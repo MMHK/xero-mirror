@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mmhk/xero-mirror/pkg/store"
@@ -59,6 +60,9 @@ type webhookEvent struct {
 	EventDateUTC  string `json:"eventDateUtc"`
 	EventType     string `json:"eventType"`
 	EventCategory string `json:"eventCategory"`
+	Data          struct {
+		Status string `json:"Status"`
+	} `json:"data"`
 }
 
 // webhookTarget 是解析後待入列的單一事件。
@@ -67,7 +71,7 @@ type webhookTarget struct {
 	entity    string
 	xeroID    string
 	eventDate time.Time
-	eventType string
+	reason    string
 }
 
 // WebhookHandler 處理 POST /webhook：驗簽、解析、去重入列。
@@ -160,24 +164,44 @@ func parseTargets(p webhookPayload) ([]webhookTarget, error) {
 		if err != nil {
 			return nil, fmt.Errorf("解析 webhook eventDateUtc %q: %w", e.EventDateUTC, err)
 		}
-		eventType := e.EventType
+		eventType := strings.ToUpper(strings.TrimSpace(e.EventType))
 		if _, ok := webhookEventTypes[eventType]; !ok {
-			slog.Warn("webhook unknown eventType, recording as webhook:unknown",
-				"event_type", e.EventType, "resource", e.ResourceID)
 			eventType = "unknown"
+		}
+		status := strings.ToUpper(strings.TrimSpace(e.Data.Status))
+		reason := eventReason(e.EventCategory, eventType, status)
+		if reason == "webhook:unknown" {
+			slog.Warn("webhook unknown eventType, recording as webhook:unknown",
+				"event_type", e.EventType, "resource", e.ResourceID, "reason", reason)
 		}
 		targets = append(targets, webhookTarget{
 			tenantID:  e.TenantID,
 			entity:    entity,
 			xeroID:    e.ResourceID,
 			eventDate: d.UTC(),
-			eventType: eventType,
+			reason:    reason,
 		})
 	}
 	if skipped > 0 {
 		slog.Info("skipping unsupported webhook categories", "count", skipped)
 	}
 	return targets, nil
+}
+
+// eventReason 依類別與 data.Status 決定 sync_jobs.reason：
+// credit note 的 DELETED/VOIDED 與 payment 的 DELETED 走狀態標記，其餘為一般 webhook:<EventType>。
+func eventReason(category, eventType, status string) string {
+	switch category {
+	case "CREDITNOTE":
+		if status == "DELETED" || status == "VOIDED" {
+			return "webhook:status:" + status
+		}
+	case "PAYMENT":
+		if status == "DELETED" {
+			return "webhook:status:" + status
+		}
+	}
+	return "webhook:" + eventType
 }
 
 // enqueue 在同一個交易內逐筆去重寫入 webhook_events，非重複才入列 sync_jobs。
@@ -203,7 +227,7 @@ func (h *WebhookHandler) enqueue(ctx context.Context, targets []webhookTarget, n
 				TenantID:  t.tenantID,
 				Entity:    t.entity,
 				XeroID:    t.xeroID,
-				Reason:    "webhook:" + t.eventType,
+				Reason:    t.reason,
 				CreatedAt: now,
 			}); err != nil {
 				return err

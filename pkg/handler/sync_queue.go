@@ -1,12 +1,13 @@
 // pkg/handler/sync_queue.go：背景 poll sync_jobs 的佇列處理器。
 // 持續撈 pending records，按 (tenant_id, entity) 分組後呼叫 Runner 同步，
-// 完成標記 done、失敗標記 failed。佇列為空時等待 pollInterval 再重試。
+// 完成刪除 job、失敗移入 failed_sync_jobs。佇列為空時等待 pollInterval 再重試。
 package handler
 
 import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -127,14 +128,76 @@ func (q *SyncJobQueue) groupJobs(jobs []store.SyncJob) map[groupKey][]store.Sync
 	return groups
 }
 
-// processGroup 處理單一 (tenant_id, entity) 群組；依實體能力分派到批量或逐筆。
+// processGroup 處理單一 (tenant_id, entity) 群組；webhook 帶狀態的 job 直接標記，
+// 其餘依實體能力分派到批量或逐筆重抓。
 func (q *SyncJobQueue) processGroup(tenantID, entity string, jobs []store.SyncJob) {
-	e := pkgsync.Entity(entity)
-	if pkgsync.SupportsBatchIDs(e) {
-		q.processBatchIDs(tenantID, e, jobs)
+	remaining := make([]store.SyncJob, 0, len(jobs))
+	// 只有支援 MarkStatus 的實體才走狀態分流；其他 reason（即使前綴像 status）落回一般重抓。
+	for _, j := range jobs {
+		if q.isClosed() {
+			return
+		}
+		if status, ok := statusFromReason(entity, j.Reason); ok {
+			q.applyStatus(j, status)
+			continue
+		}
+		remaining = append(remaining, j)
+	}
+	if len(remaining) == 0 {
 		return
 	}
-	q.processSingles(tenantID, e, jobs)
+	e := pkgsync.Entity(entity)
+	if pkgsync.SupportsBatchIDs(e) {
+		q.processBatchIDs(tenantID, e, remaining)
+		return
+	}
+	q.processSingles(tenantID, e, remaining)
+}
+
+// statusFromReason 解析 "webhook:status:<STATUS>"；依 entity 決定合法狀態：
+// CREDIT_NOTES 接受 DELETED / VOIDED，PAYMENTS 只接受 DELETED，其他 entity 一律不支援。
+func statusFromReason(entity, reason string) (string, bool) {
+	const prefix = "webhook:status:"
+	if !strings.HasPrefix(reason, prefix) {
+		return "", false
+	}
+	status := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(reason, prefix)))
+	switch entity {
+	case string(pkgsync.EntityCreditNotes):
+		if status == "DELETED" || status == "VOIDED" {
+			return status, true
+		}
+	case string(pkgsync.EntityPayments):
+		if status == "DELETED" {
+			return status, true
+		}
+	}
+	return "", false
+}
+
+// finishJob 在同一交易內補 processed_at 並刪除 job。
+// 以 job 的 createdAt 為上界，避免把處理期間新到的 webhook 事件一起標記。
+func (q *SyncJobQueue) finishJob(ctx context.Context, tx *sql.Tx, j store.SyncJob) error {
+	if err := q.store.MarkWebhookEventsProcessed(ctx, tx, j.TenantID, j.Entity, j.XeroID, time.Now().UTC(), j.CreatedAt); err != nil {
+		return err
+	}
+	return q.store.DeleteSyncJob(ctx, tx, j.ID)
+}
+
+// applyStatus 在同一個交易內更新實體狀態、補 processed_at 並刪除 job；不呼叫 Xero。
+func (q *SyncJobQueue) applyStatus(j store.SyncJob, status string) {
+	err := q.store.WithTx(q.baseCtx, func(tx *sql.Tx) error {
+		if err := q.store.MarkStatus(q.baseCtx, tx, j.TenantID, j.Entity, j.XeroID, status, time.Now().UTC()); err != nil {
+			return err
+		}
+		return q.finishJob(q.baseCtx, tx, j)
+	})
+	if err != nil {
+		slog.Warn("apply webhook status failed", "tenant", j.TenantID, "entity", j.Entity, "id", j.XeroID, "err", err)
+		q.markJobFailed(j, err.Error())
+		return
+	}
+	slog.Info("webhook status applied", "tenant", j.TenantID, "entity", j.Entity, "id", j.XeroID, "status", status)
 }
 
 // processBatchIDs 收集全部 xero_ids 呼叫 RunBatch；成功全部標記 done，失敗全部標記 failed。
@@ -175,13 +238,13 @@ func (q *SyncJobQueue) markJobsDone(jobs []store.SyncJob) {
 	}
 }
 
-// markJobDone 把單一 job 刪除（成功處理後不再保留，避免 UNIQUE KEY 擋住新的 INSERT）。
+// markJobDone 補 processed_at 並刪除單一 job（成功處理後不再保留，避免 UNIQUE KEY 擋住新的 INSERT）。
 func (q *SyncJobQueue) markJobDone(j store.SyncJob) {
 	err := q.store.WithTx(q.baseCtx, func(tx *sql.Tx) error {
-		return q.store.DeleteSyncJob(q.baseCtx, tx, j.ID)
+		return q.finishJob(q.baseCtx, tx, j)
 	})
 	if err != nil {
-		slog.Warn("delete sync_job failed", "id", j.ID, "err", err)
+		slog.Warn("finish sync_job failed", "id", j.ID, "err", err)
 	}
 }
 

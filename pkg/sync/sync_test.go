@@ -107,7 +107,8 @@ func TestRunMonthUsesCorrectDateField(t *testing.T) {
 		{EntityAccounts, "UpdatedDateUTC", `{"Accounts":[]}`},
 	}
 	for _, c := range cases {
-		got := make(chan url.Values, 1)
+		// CreditNotes 會追加 VOIDED／DELETED 兩支查詢，buffered 3 避免 handler 阻塞。
+		got := make(chan url.Values, 3)
 		r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
 			got <- req.URL.Query()
 			fmt.Fprint(w, c.json)
@@ -146,6 +147,8 @@ func TestApplyBatchCursorNeverDowngrades(t *testing.T) {
 	s := store.NewStore(db)
 	ctx := context.Background()
 	t2 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	// 帶 cursor 的中間 flush 前，sync_state 列必須已存在（正式流程由 Runner.Run 建立）。
+	require.NoError(t, s.MarkSyncRunning(ctx, "downgrade", "INVOICE"))
 	for _, cur := range []time.Time{t2, t2.Add(-time.Hour)} {
 		require.NoError(t, s.ApplyBatch(ctx, store.Batch{TenantID: "downgrade", Entity: "INVOICE", Cursor: &cur}))
 	}
@@ -161,7 +164,7 @@ func TestRunBatchDedupKeepsOrder(t *testing.T) {
 	r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
 		got <- req.URL.Query().Get("IDs")
-		fmt.Fprint(w, `{"Invoices":[]}`)
+		fmt.Fprint(w, `{"Invoices":[{"InvoiceID":"inv-a"},{"InvoiceID":"inv-b"}]}`)
 	})
 	err := r.RunBatch(context.Background(), "t1", EntityInvoices, []string{"inv-a", "inv-b", "inv-a", ""})
 	require.NoError(t, err)
@@ -174,8 +177,13 @@ func TestRunBatchChunksAt30(t *testing.T) {
 	got := make(chan string, 2)
 	r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
 		calls.Add(1)
-		got <- req.URL.Query().Get("IDs")
-		fmt.Fprint(w, `{"Invoices":[]}`)
+		idsParam := req.URL.Query().Get("IDs")
+		got <- idsParam
+		objs := make([]string, 0, 30)
+		for _, id := range strings.Split(idsParam, ",") {
+			objs = append(objs, fmt.Sprintf(`{"InvoiceID":%q}`, id))
+		}
+		fmt.Fprintf(w, `{"Invoices":[%s]}`, strings.Join(objs, ","))
 	})
 	ids := make([]string, 31)
 	for i := range ids {
@@ -242,6 +250,8 @@ func TestRunIncrementalUsesCursor(t *testing.T) {
 		fmt.Fprint(w, emptyByEntity[EntityInvoices])
 	})
 	// 先寫入 cursor 水位，再驗證增量請求有帶 If-Modified-Since。
+	// 帶 cursor 的中間 flush 前，sync_state 列必須已存在（正式流程由 Runner.Run 建立）。
+	require.NoError(t, st.MarkSyncRunning(ctx, "t1", string(EntityInvoices)))
 	require.NoError(t, st.ApplyBatch(ctx, store.Batch{
 		TenantID: "t1", Entity: string(EntityInvoices), Cursor: &cursor,
 	}))
@@ -307,9 +317,13 @@ func TestRunAllMonthCoversTenantsAndEntities(t *testing.T) {
 	start := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	require.NoError(t, r.RunAllMonth(ctx, start, start.AddDate(0, 1, 0)))
 	for _, id := range tenants {
-		require.Len(t, hits[id], len(Entities()), "tenant %s 應只被呼叫五個實體各一次", id)
+		require.Len(t, hits[id], len(Entities()), "tenant %s 應涵蓋五個實體", id)
 		for _, e := range Entities() {
-			require.Equal(t, 1, hits[id][e], "tenant %s 的 %s 應被呼叫一次", id, e)
+			want := 1
+			if e == EntityCreditNotes {
+				want = 3 // 主查詢 + VOIDED + DELETED 追加查詢
+			}
+			require.Equal(t, want, hits[id][e], "tenant %s 的 %s 請求次數不符", id, e)
 		}
 	}
 }
@@ -343,6 +357,8 @@ func TestRunMonthDoesNotAdvanceCursor(t *testing.T) {
 		fmt.Fprint(w, `{"Invoices":[{"InvoiceID":"inv-month-1","Total":123.4500}]}`)
 	})
 	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
+	// 帶 cursor 的中間 flush 前，sync_state 列必須已存在（正式流程由 Runner.Run 建立）。
+	require.NoError(t, st.MarkSyncRunning(ctx, tenant, string(EntityInvoices)))
 	require.NoError(t, st.ApplyBatch(ctx, store.Batch{
 		TenantID: tenant, Entity: string(EntityInvoices), Cursor: &cursor,
 	}))
@@ -366,6 +382,8 @@ func TestRunFetchFailureKeepsCursor(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 	})
 	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
+	// 帶 cursor 的中間 flush 前，sync_state 列必須已存在（正式流程由 Runner.Run 建立）。
+	require.NoError(t, st.MarkSyncRunning(ctx, tenant, string(EntityInvoices)))
 	require.NoError(t, st.ApplyBatch(ctx, store.Batch{
 		TenantID: tenant, Entity: string(EntityInvoices), Cursor: &cursor,
 	}))
@@ -467,7 +485,7 @@ func TestRunEntityMonthOnlyRequestsEntity(t *testing.T) {
 func TestRunSendsIfModifiedSinceByEntity(t *testing.T) {
 	cursor := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	for _, entity := range []Entity{EntityCreditNotes, EntityPayments, EntityContacts} {
-		got := make(chan string, 1)
+		got := make(chan string, 3)
 		r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
 			got <- req.Header.Get("If-Modified-Since")
 			fmt.Fprint(w, emptyByEntity[entity])
@@ -480,7 +498,7 @@ func TestRunSendsIfModifiedSinceByEntity(t *testing.T) {
 // TestRunOmitsIfModifiedSinceWithoutCursor 驗證首跑（Cursor 為 nil）不送 If-Modified-Since。
 func TestRunOmitsIfModifiedSinceWithoutCursor(t *testing.T) {
 	for _, entity := range []Entity{EntityCreditNotes, EntityPayments, EntityContacts} {
-		got := make(chan bool, 1)
+		got := make(chan bool, 3)
 		r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
 			got <- req.Header.Get("If-Modified-Since") != ""
 			fmt.Fprint(w, emptyByEntity[entity])
@@ -544,6 +562,8 @@ func TestRunChunkedWriteFailureAdvancesCursorToLastChunk(t *testing.T) {
 		fmt.Fprint(w, invoicePage(fmt.Sprintf("inv-fail-%d", page), 100, base.Add(time.Duration(page)*time.Minute)))
 	})
 	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
+	// 帶 cursor 的中間 flush 前，sync_state 列必須已存在（正式流程由 Runner.Run 建立）。
+	require.NoError(t, st.MarkSyncRunning(ctx, tenant, string(EntityInvoices)))
 	require.NoError(t, st.ApplyBatch(ctx, store.Batch{
 		TenantID: tenant, Entity: string(EntityInvoices), Cursor: &old,
 	}))
@@ -560,6 +580,29 @@ func TestRunChunkedWriteFailureAdvancesCursorToLastChunk(t *testing.T) {
 	require.Equal(t, "failed", got.Status, "最終 fetch 失敗時 status 應為 failed")
 }
 
+// TestRunMonthChunkBoundaryFinalizesIdle 驗證 month 模式資料量剛好是 writeChunkRows 整數倍時，
+// 最後一頁的中途 flush 已寫完全部資料，收尾仍要把 sync_state.status 從 running 收成 idle。
+func TestRunMonthChunkBoundaryFinalizesIdle(t *testing.T) {
+	ctx := context.Background()
+	const tenant = "t4chunk-boundary"
+	base := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	pages := writeChunkRows / 100
+	r, st := newDBRunner(t, func(w http.ResponseWriter, req *http.Request) {
+		page, _ := strconv.Atoi(req.URL.Query().Get("page"))
+		if page > pages {
+			fmt.Fprint(w, `{"Invoices":[]}`)
+			return
+		}
+		fmt.Fprint(w, invoicePage(fmt.Sprintf("inv-bound-%d", page), 100, base))
+	})
+	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
+	require.NoError(t, r.Run(ctx, tenant, EntityInvoices, monthWindow()))
+	got, err := st.GetSyncState(ctx, tenant, string(EntityInvoices))
+	require.NoError(t, err)
+	require.Equal(t, "idle", got.Status, "整倍數批次收尾後 status 應為 idle")
+	require.Nil(t, got.CursorTime, "month 模式不推進 cursor")
+}
+
 // TestRunSingleUsesSingleGetEndpoint 驗證 RunSingle 以 /{Entity}/{id} 端點抓取，
 // 且回應格式與 list 相同（包在 array 裡）可正確解析。
 func TestRunSingleUsesSingleGetEndpoint(t *testing.T) {
@@ -574,12 +617,12 @@ func TestRunSingleUsesSingleGetEndpoint(t *testing.T) {
 	require.Equal(t, "/CreditNotes/cn-123", <-got, "應使用 single get 端點")
 }
 
-// TestRunSingleRejectsUnsupported 驗證不支援 single get 的實體（如 Invoices）會回錯。
+// TestRunSingleRejectsUnsupported 驗證不支援 single get 的實體（如 Contacts）會回錯。
 func TestRunSingleRejectsUnsupported(t *testing.T) {
 	r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
 		t.Fatal("不應發出請求")
 	})
-	err := r.RunSingle(context.Background(), "t1", EntityInvoices, "inv-1")
+	err := r.RunSingle(context.Background(), "t1", EntityContacts, "c-1")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "不支援 single get")
 }
@@ -598,7 +641,7 @@ func TestSupportsSingleGetCoversExpectedEntities(t *testing.T) {
 	require.True(t, SupportsSingleGet(EntityCreditNotes))
 	require.True(t, SupportsSingleGet(EntityPayments))
 	require.True(t, SupportsSingleGet(EntityAccounts))
-	require.False(t, SupportsSingleGet(EntityInvoices), "Invoices 支援 batch IDs，不需要 single get")
+	require.True(t, SupportsSingleGet(EntityInvoices))
 	require.False(t, SupportsSingleGet(EntityContacts), "Contacts 支援 batch IDs，不需要 single get")
 }
 
@@ -627,7 +670,8 @@ func TestRunMarksFailedOnError(t *testing.T) {
 		w.WriteHeader(http.StatusBadRequest)
 	})
 	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
-	// 先寫入 cursor 水位
+	// 先寫入 cursor 水位（sync_state 列由 MarkSyncRunning 建立，模擬正式流程）
+	require.NoError(t, st.MarkSyncRunning(ctx, tenant, string(EntityInvoices)))
 	require.NoError(t, st.ApplyBatch(ctx, store.Batch{
 		TenantID: tenant, Entity: string(EntityInvoices), Cursor: &cursor,
 	}))
@@ -657,6 +701,8 @@ func TestChunkSaveIntermediateFlushUpdatesCursor(t *testing.T) {
 		fmt.Fprint(w, invoicePage(fmt.Sprintf("inv-mid-%d", page), 100, base.Add(time.Duration(page)*time.Minute)))
 	})
 	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
+	// 帶 cursor 的中間 flush 前，sync_state 列必須已存在（正式流程由 Runner.Run 建立）。
+	require.NoError(t, st.MarkSyncRunning(ctx, tenant, string(EntityInvoices)))
 	require.NoError(t, st.ApplyBatch(ctx, store.Batch{
 		TenantID: tenant, Entity: string(EntityInvoices), Cursor: &old,
 	}))
@@ -705,4 +751,95 @@ func TestFinalFlushCursorMinusOneSecond(t *testing.T) {
 	require.NotNil(t, got.CursorTime)
 	expectedCursor := maxTime.Add(-time.Second)
 	require.True(t, got.CursorTime.Equal(expectedCursor), "最終 cursor 應為 maxAt - 1 秒")
+}
+
+// seedBatchInvoices 種入 inv-a（PAID）與 inv-b（AUTHORISED），供批次 upsert 鑑別。
+func seedBatchInvoices(t *testing.T, st *store.Store, tenant string) {
+	t.Helper()
+	paid, authorised := "PAID", "AUTHORISED"
+	rows := []struct {
+		id     string
+		status *string
+	}{{"inv-a", &paid}, {"inv-b", &authorised}}
+	require.NoError(t, st.WithTx(context.Background(), func(tx *sql.Tx) error {
+		for _, r := range rows {
+			if err := st.UpsertInvoice(context.Background(), tx, store.Invoice{
+				TenantID: tenant, InvoiceID: r.id, Status: r.status, SyncedAt: time.Now().UTC(),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+// newBatchInvoiceRunner 建立 mock client：/Invoices 只回 inv-a（AUTHORISED），其他路徑回 404。
+func newBatchInvoiceRunner(t *testing.T, st *store.Store) *Runner {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/Invoices" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, `{"Invoices":[{"InvoiceID":"inv-a","Status":"AUTHORISED"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := xero.NewClientWithTokenSource(srv.URL, func(context.Context, string) (string, error) {
+		return "tok", nil
+	})
+	require.NoError(t, err)
+	return NewRunner(c, st)
+}
+
+// TestRunBatchMissingIDMarksDeleted 驗證缺少的 invoice 走 single GET 後標記 DELETED，
+// 有回傳的 inv-a 由 PAID upsert 成 AUTHORISED。
+func TestRunBatchMissingIDMarksDeleted(t *testing.T) {
+	dsn := os.Getenv("TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("未設定 TEST_MYSQL_DSN")
+	}
+	tests.LockTestDatabase(t, dsn)
+	ctx := context.Background()
+	db, err := store.OpenMigrated(ctx, dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { db.Close() })
+	st := store.NewStore(db)
+	tenant := "t13batch-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	t.Cleanup(func() { require.NoError(t, st.DeleteTenant(ctx, tenant)) })
+	seedBatchInvoices(t, st, tenant)
+	require.NoError(t, newBatchInvoiceRunner(t, st).RunBatch(ctx, tenant, EntityInvoices, []string{"inv-a", "inv-b"}))
+
+	var kept, deleted string
+	require.NoError(t, db.QueryRowContext(ctx,
+		"SELECT status FROM xero_invoices WHERE tenant_id = ? AND invoice_id = ?", tenant, "inv-a").Scan(&kept))
+	require.NoError(t, db.QueryRowContext(ctx,
+		"SELECT status FROM xero_invoices WHERE tenant_id = ? AND invoice_id = ?", tenant, "inv-b").Scan(&deleted))
+	require.Equal(t, "AUTHORISED", kept)
+	require.Equal(t, "DELETED", deleted)
+}
+
+// TestRequestQueryFilters 驗證 buildRequest／extraQueries 的狀態與歸檔過濾參數。
+func TestRequestQueryFilters(t *testing.T) {
+	q, _ := buildRequest(entitySpecs[EntityInvoices], Window{})
+	require.Equal(t, "AUTHORISED,PAID,SUBMITTED,VOIDED,DELETED", q.Get("Statuses"))
+	require.NotContains(t, q.Get("Statuses"), "DRAFT")
+
+	cq, _ := buildRequest(entitySpecs[EntityContacts], Window{})
+	require.Equal(t, "true", cq.Get("includeArchived"))
+
+	extra := extraQueries(EntityCreditNotes, entitySpecs[EntityCreditNotes], Window{})
+	require.Len(t, extra, 2)
+	require.Equal(t, `Status=="VOIDED"`, extra[0].Get("where"))
+	require.Equal(t, `Status=="DELETED"`, extra[1].Get("where"))
+}
+
+// TestRunBatchSendsInvoiceStatuses 驗證批量 IDs 查詢同樣帶 Statuses。
+func TestRunBatchSendsInvoiceStatuses(t *testing.T) {
+	got := make(chan string, 1)
+	r := newRunner(t, func(w http.ResponseWriter, req *http.Request) {
+		got <- req.URL.Query().Get("Statuses")
+		fmt.Fprint(w, `{"Invoices":[{"InvoiceID":"inv-a"}]}`)
+	})
+	require.NoError(t, r.RunBatch(context.Background(), "t1", EntityInvoices, []string{"inv-a"}))
+	require.Equal(t, "AUTHORISED,PAID,SUBMITTED,VOIDED,DELETED", <-got)
 }

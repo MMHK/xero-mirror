@@ -57,13 +57,15 @@ type entitySpec struct {
 	monthFilterField string // 月度過濾使用的欄位名稱（"Date" 或 "UpdatedDateUTC"）
 	supportsBatchIDs bool   // 支援 ?IDs=uuid1,uuid2,... 批量查詢
 	singlePath       string // single get 端點路徑模板（含 %s 佔位符），空字串代表不支援
+	statuses         string // 非空時列表與 IDs 查詢都帶 Statuses=A,B
+	includeArchived  bool   // true 時列表與 IDs 查詢都帶 includeArchived=true
 }
 
 // entitySpecs 是五個實體的端點能力表（對照 doc/spec.md §5）。
 var entitySpecs = map[Entity]entitySpec{
-	EntityContacts:    {path: "/Contacts", paginated: true, supportsSince: true, monthFilter: true, monthFilterField: "UpdatedDateUTC", supportsBatchIDs: true, singlePath: ""},
+	EntityContacts:    {path: "/Contacts", paginated: true, supportsSince: true, monthFilter: true, monthFilterField: "UpdatedDateUTC", supportsBatchIDs: true, singlePath: "", includeArchived: true},
 	EntityAccounts:    {path: "/Accounts", paginated: false, supportsSince: false, monthFilter: true, monthFilterField: "UpdatedDateUTC", supportsBatchIDs: false, singlePath: "/Accounts/%s"},
-	EntityInvoices:    {path: "/Invoices", paginated: true, supportsSince: true, monthFilter: true, monthFilterField: "Date", supportsBatchIDs: true, singlePath: ""},
+	EntityInvoices:    {path: "/Invoices", paginated: true, supportsSince: true, monthFilter: true, monthFilterField: "Date", supportsBatchIDs: true, singlePath: "/Invoices/%s", statuses: "AUTHORISED,PAID,SUBMITTED,VOIDED,DELETED"},
 	EntityCreditNotes: {path: "/CreditNotes", paginated: true, supportsSince: true, monthFilter: true, monthFilterField: "Date", supportsBatchIDs: false, singlePath: "/CreditNotes/%s"},
 	EntityPayments:    {path: "/Payments", paginated: true, supportsSince: true, monthFilter: true, monthFilterField: "Date", supportsBatchIDs: false, singlePath: "/Payments/%s"},
 }
@@ -119,33 +121,53 @@ func (r *Runner) Run(ctx context.Context, tenantID string, entity Entity, w Wind
 	}()
 
 	query, headers := buildRequest(spec, w)
+	queries := append([]url.Values{query}, extraQueries(entity, spec, w)...)
 	a := &pageApplier{
 		tenantID: tenantID, entity: entity,
 		store: r.store, ctx: ctx,
 		syncedAt: time.Now().UTC(), trackCursor: w.MonthStart == nil,
+		multiQuery: len(queries) > 1,
 	}
-	if spec.paginated {
-		if err := r.client.GetPages(ctx, tenantID, spec.path, query, headers, a.handle); err != nil {
+	// 依序跑主查詢與追加查詢（credit notes 需要多跑 VOIDED／DELETED）；共用同一個
+	// pageApplier，最後只 flush 一次、只推進一次 cursor。
+	for _, q := range queries {
+		if spec.paginated {
+			if err := r.client.GetPages(ctx, tenantID, spec.path, q, headers, a.handle); err != nil {
+				return fmt.Errorf("同步 %s: %w", entity, err)
+			}
+			continue
+		}
+		body, err := r.client.Get(ctx, tenantID, spec.path, q, headers)
+		if err != nil {
 			return fmt.Errorf("同步 %s: %w", entity, err)
 		}
-	} else if body, err := r.client.Get(ctx, tenantID, spec.path, query, headers); err != nil {
-		return fmt.Errorf("同步 %s: %w", entity, err)
-	} else if _, err := a.handle(0, body); err != nil {
-		return fmt.Errorf("同步 %s: %w", entity, err)
+		if _, err := a.handle(0, body); err != nil {
+			return fmt.Errorf("同步 %s: %w", entity, err)
+		}
 	}
 	if r.store != nil {
-		if a.total > 0 {
+		if a.mapped > 0 {
 			cursor := (*time.Time)(nil)
 			if a.trackCursor && a.maxAt != nil {
 				// -1 秒策略，避免漏資料
 				t := a.maxAt.Add(-time.Second)
 				cursor = &t
 			}
-			if err := a.flush(cursor, true); err != nil {
+			if a.pending() == 0 {
+				// 最後一頁已在 chunk flush 寫完（資料量剛好是 writeChunkRows 整數倍），
+				// 空批次會被 ApplyBatch 直接略過，仍要在此收尾 status。
+				now := time.Now().UTC()
+				if err := r.store.UpsertSyncStateWithoutTx(ctx, store.SyncState{
+					TenantID: tenantID, Entity: string(entity),
+					CursorTime: cursor, LastRunAt: &now, Status: "idle",
+				}); err != nil {
+					return fmt.Errorf("同步 %s: 收尾狀態: %w", entity, err)
+				}
+			} else if err := a.flush(cursor, true); err != nil {
 				return fmt.Errorf("同步 %s: %w", entity, err)
 			}
 		} else {
-			// 沒有資料時，也要更新 status 和 last_run_at
+			// 沒有可寫入的資料時，也要更新 status 和 last_run_at（例如整頁都是 DRAFT）
 			now := time.Now().UTC()
 			var cursor *time.Time
 			if a.trackCursor && a.maxAt != nil {
@@ -164,7 +186,7 @@ func (r *Runner) Run(ctx context.Context, tenantID string, entity Entity, w Wind
 			}
 		}
 	}
-	slog.Info("sync completed", "tenant", tenantID, "entity", entity, "count", a.total)
+	slog.Info("sync completed", "tenant", tenantID, "entity", entity, "count", a.mapped, "fetched", a.total)
 	return nil
 }
 
@@ -205,20 +227,88 @@ func (r *Runner) RunBatch(ctx context.Context, tenantID string, entity Entity, i
 		tenantID: tenantID, entity: entity,
 		store: r.store, ctx: ctx,
 		syncedAt: time.Now().UTC(), trackCursor: false,
+		seenIDs: make(map[string]struct{}, len(unique)),
 	}
 	for _, chunk := range chunkIDs(unique, maxBatchIDs) {
 		query := url.Values{}
 		query.Set("IDs", strings.Join(chunk, ","))
+		applyStatusFilters(query, spec)
 		if err := r.client.GetPages(ctx, tenantID, spec.path, query, nil, a.handle); err != nil {
 			return fmt.Errorf("批量同步 %s: %w", entity, err)
 		}
 	}
-	if a.total > 0 {
-		if err := a.flush(nil, true); err != nil {
-			return fmt.Errorf("批量同步 %s: %w", entity, err)
+	if r.store != nil {
+		if a.mapped > 0 {
+			if a.pending() == 0 {
+				// 最後一批已在 chunk flush 寫完，空批次會被 ApplyBatch 直接略過，
+				// 仍要在此收尾 status；RunBatch 不推進 cursor，CursorTime 保持 nil。
+				now := time.Now().UTC()
+				if err := r.store.UpsertSyncStateWithoutTx(ctx, store.SyncState{
+					TenantID: tenantID, Entity: string(entity),
+					CursorTime: nil, LastRunAt: &now, Status: "idle",
+				}); err != nil {
+					return fmt.Errorf("批量同步 %s: 收尾狀態: %w", entity, err)
+				}
+			} else if err := a.flush(nil, true); err != nil {
+				return fmt.Errorf("批量同步 %s: %w", entity, err)
+			}
+		} else {
+			// 整批都沒有可寫入的資料（全部被 mapping 濾掉或回應為空）時，也要把 running 收尾成 idle；
+			// RunBatch 不推進 cursor，CursorTime 保持 nil。
+			now := time.Now().UTC()
+			if err := r.store.UpsertSyncStateWithoutTx(ctx, store.SyncState{
+				TenantID: tenantID, Entity: string(entity),
+				CursorTime: nil, LastRunAt: &now, Status: "idle",
+			}); err != nil {
+				slog.Warn("update sync_state failed", "tenant", tenantID, "entity", entity, "err", err)
+			}
 		}
 	}
-	slog.Info("batch sync completed", "tenant", tenantID, "entity", entity, "ids", len(ids), "count", a.total)
+	if err := r.handleMissingIDs(ctx, tenantID, entity, unique, a.seenIDs); err != nil {
+		return err
+	}
+	slog.Info("batch sync completed", "tenant", tenantID, "entity", entity, "ids", len(ids), "count", a.mapped, "fetched", a.total)
+	return nil
+}
+
+// missingIDs 回傳 requested 中沒出現在 seen 的 ID，保留原順序。
+func missingIDs(requested []string, seen map[string]struct{}) []string {
+	var missing []string
+	for _, id := range requested {
+		if _, ok := seen[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	return missing
+}
+
+// handleMissingIDs 補抓批量回應中沒回傳的 ID：invoices 逐筆走 single get（404 由 RunSingle
+// 標記為 DELETED），其他實體沒有 single get 只能記警告略過。單筆非 404 失敗會繼續處理其他
+// missing，最後回傳彙總錯誤讓整批失敗。
+func (r *Runner) handleMissingIDs(ctx context.Context, tenantID string, entity Entity, requested []string, seen map[string]struct{}) error {
+	missing := missingIDs(requested, seen)
+	if len(missing) == 0 {
+		return nil
+	}
+	slog.Warn("batch response missing ids", "tenant", tenantID, "entity", entity, "missing", len(missing))
+	if entity != EntityInvoices {
+		slog.Warn("batch response missing ids, skipped", "tenant", tenantID, "entity", entity, "count", len(missing))
+		return nil
+	}
+	var firstErr error
+	failed := 0
+	for _, id := range missing {
+		if err := r.RunSingle(ctx, tenantID, entity, id); err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			slog.Warn("single get fallback failed", "tenant", tenantID, "entity", entity, "id", id, "err", err)
+		}
+	}
+	if firstErr != nil {
+		return fmt.Errorf("補抓 %s 缺少的 %d 個 ID 失敗: %w", entity, failed, firstErr)
+	}
 	return nil
 }
 
@@ -232,12 +322,24 @@ func (r *Runner) RunSingle(ctx context.Context, tenantID string, entity Entity, 
 	if spec.singlePath == "" {
 		return fmt.Errorf("single get %s: 端點不支援 single get", entity)
 	}
-	if strings.TrimSpace(id) == "" {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return nil
 	}
 	path := fmt.Sprintf(spec.singlePath, id)
 	body, err := r.client.Get(ctx, tenantID, path, nil, nil)
 	if err != nil {
+		if xero.IsNotFound(err) && (entity == EntityInvoices || entity == EntityCreditNotes || entity == EntityPayments) {
+			// 404 安全網：Xero 已無此資源，本地照實標記 DELETED。
+			if r.store == nil {
+				return nil
+			}
+			if merr := r.store.MarkDeleted(ctx, tenantID, string(entity), id); merr != nil {
+				return fmt.Errorf("single get %s/%s: mark deleted: %w", entity, id, merr)
+			}
+			slog.Info("single get not found, marked deleted", "tenant", tenantID, "entity", entity, "id", id)
+			return nil
+		}
 		return fmt.Errorf("single get %s/%s: %w", entity, id, err)
 	}
 	syncedAt := time.Now().UTC()
@@ -413,14 +515,17 @@ type pageApplier struct {
 	ctx         context.Context
 	syncedAt    time.Time
 	trackCursor bool
+	multiQuery  bool                // 本輪有多支 query；中途 flush 不得推進 cursor
+	seenIDs     map[string]struct{} // 批量查詢回傳過的 ID；nil 表示不需要追蹤（Run／RunSingle）
 	batch       store.Batch
 	maxAt       *time.Time
 	total       int
+	mapped      int
 	written     int
 }
 
 // handle 解析單頁並累積到批次；達 writeChunkRows 即 flush（cursor 留到最後一次）。
-// page 供 debug log 追蹤進度；maxAt 與 total 跨所有頁累積，不因 flush 重置。
+// page 供 debug log 追蹤進度；maxAt、total 與 mapped 跨所有頁累積，不因 flush 重置。
 func (a *pageApplier) handle(page int, body []byte) (int, error) {
 	b, n, maxAt, err := decodePage(a.entity, body, a.tenantID, a.syncedAt)
 	if err != nil {
@@ -429,6 +534,20 @@ func (a *pageApplier) handle(page int, body []byte) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
+	if a.seenIDs != nil {
+		switch a.entity {
+		case EntityInvoices:
+			for i := range b.Invoices {
+				a.seenIDs[b.Invoices[i].InvoiceID] = struct{}{}
+			}
+		case EntityContacts:
+			for i := range b.Contacts {
+				a.seenIDs[b.Contacts[i].ContactID] = struct{}{}
+			}
+		}
+	}
+	// 本頁實際要寫入的列數（可能因 DRAFT 過濾而少於 n）
+	rows := len(b.Contacts) + len(b.Accounts) + len(b.Invoices) + len(b.CreditNotes) + len(b.Payments)
 	a.batch.Contacts = append(a.batch.Contacts, b.Contacts...)
 	a.batch.Accounts = append(a.batch.Accounts, b.Accounts...)
 	a.batch.Invoices = append(a.batch.Invoices, b.Invoices...)
@@ -438,12 +557,13 @@ func (a *pageApplier) handle(page int, body []byte) (int, error) {
 		a.maxAt = latest(a.maxAt, maxAt)
 	}
 	a.total += n
+	a.mapped += rows
 	slog.Debug("fetching page", "tenant", a.tenantID, "entity", a.entity, "page", page, "count", n)
 	if a.pending() >= writeChunkRows {
-		// 中間 flush 也帶 cursor（因為資料已按 UpdatedDateUTC 排序）
-		// -1 秒策略，避免漏資料
+		// 多 query 時中途 flush 不帶 cursor：後續 query 可能回傳較舊的列，
+		// 中途推進會讓它們永久漏抓；cursor 只在整輪最後一次 flush 推進。
 		var cursor *time.Time
-		if a.trackCursor && a.maxAt != nil {
+		if a.trackCursor && !a.multiQuery && a.maxAt != nil {
 			t := a.maxAt.Add(-time.Second)
 			cursor = &t
 		}
@@ -525,24 +645,26 @@ func decodeAccounts(body []byte, tenantID string, syncedAt time.Time) (store.Bat
 	return b, len(b.Accounts), maxUpdatedAt(b.Accounts, func(a store.Account) *time.Time { return a.XeroUpdatedAt }), nil
 }
 
-// decodeInvoices 解析 /Invoices 單頁；n 是本頁筆數。
+// decodeInvoices 解析 /Invoices 單頁；n 是原始回應筆數（非濾掉 DRAFT 後的列數），
+// 否則 GetPages 會提早停止分頁。
 func decodeInvoices(body []byte, tenantID string, syncedAt time.Time) (store.Batch, int, *time.Time, error) {
 	var resp xero.InvoicesResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return store.Batch{}, 0, nil, fmt.Errorf("解析 %s: %w", EntityInvoices, err)
 	}
 	b := store.Batch{TenantID: tenantID, Invoices: toStoreInvoices(resp.Invoices, tenantID, syncedAt)}
-	return b, len(b.Invoices), maxUpdatedAt(b.Invoices, func(i store.Invoice) *time.Time { return i.XeroUpdatedAt }), nil
+	return b, len(resp.Invoices), maxUpdatedAt(b.Invoices, func(i store.Invoice) *time.Time { return i.XeroUpdatedAt }), nil
 }
 
-// decodeCreditNotes 解析 /CreditNotes 單頁；n 是本頁筆數。
+// decodeCreditNotes 解析 /CreditNotes 單頁；n 是原始回應筆數（非濾掉 DRAFT 後的列數），
+// 否則 GetPages 會提早停止分頁。
 func decodeCreditNotes(body []byte, tenantID string, syncedAt time.Time) (store.Batch, int, *time.Time, error) {
 	var resp xero.CreditNotesResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return store.Batch{}, 0, nil, fmt.Errorf("解析 %s: %w", EntityCreditNotes, err)
 	}
 	b := store.Batch{TenantID: tenantID, CreditNotes: toStoreCreditNotes(resp.CreditNotes, tenantID, syncedAt)}
-	return b, len(b.CreditNotes), maxUpdatedAt(b.CreditNotes, func(c store.CreditNote) *time.Time { return c.XeroUpdatedAt }), nil
+	return b, len(resp.CreditNotes), maxUpdatedAt(b.CreditNotes, func(c store.CreditNote) *time.Time { return c.XeroUpdatedAt }), nil
 }
 
 // decodePayments 解析 /Payments 單頁；n 是本頁筆數。
@@ -580,6 +702,7 @@ func buildRequest(spec entitySpec, w Window) (url.Values, map[string]string) {
 	if w.Cursor != nil && spec.supportsSince {
 		headers["If-Modified-Since"] = w.Cursor.UTC().Format(http.TimeFormat)
 	}
+	applyStatusFilters(query, spec)
 	if w.MonthStart == nil || w.MonthEnd == nil {
 		return query, headers
 	}
@@ -587,6 +710,41 @@ func buildRequest(spec entitySpec, w Window) (url.Values, map[string]string) {
 		query.Set("where", monthWhere(spec.monthFilterField, *w.MonthStart, *w.MonthEnd))
 	}
 	return query, headers
+}
+
+// applyStatusFilters 依端點能力補上狀態過濾：Statuses 與 includeArchived 同時套用於
+// 列表查詢與 ?IDs= 批量查詢。
+func applyStatusFilters(query url.Values, spec entitySpec) {
+	if spec.statuses != "" {
+		query.Set("Statuses", spec.statuses)
+	}
+	if spec.includeArchived {
+		query.Set("includeArchived", "true")
+	}
+}
+
+// extraQueries 回傳主查詢之外要追加的查詢；目前只有 credit notes 需要補抓 VOIDED 與
+// DELETED（/CreditNotes 不支援 Statuses），月度視窗時沿用 monthWhere 的日期片段。
+// 這兩支是 best-effort fallback，主路徑是 webhook 的 data.Status 狀態事件。
+func extraQueries(entity Entity, spec entitySpec, w Window) []url.Values {
+	if entity != EntityCreditNotes {
+		return nil
+	}
+	return []url.Values{
+		statusQuery(spec, w, "VOIDED"),
+		statusQuery(spec, w, "DELETED"),
+	}
+}
+
+// statusQuery 組出單一狀態的 where 查詢；月度視窗時以 && 串接日期片段。
+func statusQuery(spec entitySpec, w Window, status string) url.Values {
+	where := fmt.Sprintf("Status==%q", status)
+	if spec.monthFilter && spec.monthFilterField != "" && w.MonthStart != nil && w.MonthEnd != nil {
+		where += "&&" + monthWhere(spec.monthFilterField, *w.MonthStart, *w.MonthEnd)
+	}
+	query, _ := buildRequest(spec, w)
+	query.Set("where", where)
+	return query
 }
 
 // monthWhere 組出 Xero where 條件（UTC 年月日、半開區間）：{field}>=DateTime(...)&&{field}<DateTime(...)。
