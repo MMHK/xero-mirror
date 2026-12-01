@@ -29,6 +29,7 @@ type Batch struct {
 // IsFinalFlush=true 時更新 cursor、status、last_run_at（最後一次 flush 或空資料）；
 // IsFinalFlush=false 且 Cursor!=nil 時只更新 cursor_time（中間 flush，記錄進度但不改變狀態）。
 // 任一 upsert 失敗即整筆回滾；空批次（無資料、無 cursor）直接回 nil。
+// 前置條件：帶 cursor 的中間 flush 前，sync_state 列必須已存在（Runner.Run／RunBatch 會先呼叫 MarkSyncRunning）。
 func (s *Store) ApplyBatch(ctx context.Context, b Batch) error {
 	if b.empty() {
 		return nil

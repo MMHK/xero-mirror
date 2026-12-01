@@ -145,6 +145,8 @@ func TestMarkSyncFailedPreservesCursor(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	cursor := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	// 正式流程由 Runner.Run 先建立 sync_state 列，這裡照做。
+	require.NoError(t, s.MarkSyncRunning(ctx, "t-cursor-preserve", "INVOICE"))
 	require.NoError(t, s.ApplyBatch(ctx, Batch{
 		TenantID: "t-cursor-preserve", Entity: "INVOICE", Cursor: &cursor,
 	}))
@@ -173,4 +175,105 @@ func TestMarkSyncFailedUpdatesLastRunAt(t *testing.T) {
 	require.NotNil(t, st.LastRunAt, "MarkSyncFailed 應更新 last_run_at")
 	require.True(t, st.LastRunAt.After(before), "last_run_at 應在呼叫時間之後")
 	require.True(t, st.LastRunAt.Before(after), "last_run_at 應在合理範圍內")
+}
+
+// TestMarkWebhookEventsProcessedBoundary 驗證只標記同 tenant／entity／xero_id 且 received_at <= upTo 的事件。
+func TestMarkWebhookEventsProcessedBoundary(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	upTo := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	events := []WebhookEvent{
+		{EventID: "ev-early", TenantID: "t1", Entity: "CREDIT_NOTES", XeroID: "cn-1", ReceivedAt: upTo.Add(-time.Hour)},
+		{EventID: "ev-late", TenantID: "t1", Entity: "CREDIT_NOTES", XeroID: "cn-1", ReceivedAt: upTo.Add(time.Hour)},
+		{EventID: "ev-other", TenantID: "t2", Entity: "CREDIT_NOTES", XeroID: "cn-1", ReceivedAt: upTo.Add(-time.Hour)},
+	}
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		for _, e := range events {
+			if _, err := s.InsertWebhookEvent(ctx, tx, e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.MarkWebhookEventsProcessed(ctx, tx, "t1", "CREDIT_NOTES", "cn-1", upTo, upTo)
+	}))
+	for _, c := range []struct {
+		id   string
+		want bool
+	}{{"ev-early", true}, {"ev-late", false}, {"ev-other", false}} {
+		var processed sql.NullTime
+		require.NoError(t, s.db.QueryRowContext(ctx,
+			"SELECT processed_at FROM webhook_events WHERE event_id = ?", c.id).Scan(&processed))
+		require.Equal(t, c.want, processed.Valid, c.id)
+	}
+}
+
+// seedMarkStatusNotes 種入 t-a／t-b 各一筆 AUTHORISED credit note。
+func seedMarkStatusNotes(t *testing.T, s *Store, ctx context.Context, syncedAt time.Time) {
+	t.Helper()
+	status := "AUTHORISED"
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		for _, tenant := range []string{"t-a", "t-b"} {
+			if err := s.UpsertCreditNote(ctx, tx, CreditNote{
+				TenantID: tenant, CreditNoteID: "cn-1", Status: &status, SyncedAt: syncedAt,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+}
+
+// assertMarkStatus 驗證指定 tenant 的 credit note 狀態與 synced_at。
+func assertMarkStatus(t *testing.T, s *Store, ctx context.Context, tenant, want string, wantAt time.Time) {
+	t.Helper()
+	var status string
+	var syncedAt time.Time
+	require.NoError(t, s.db.QueryRowContext(ctx,
+		"SELECT status, synced_at FROM xero_credit_notes WHERE tenant_id = ? AND credit_note_id = ?",
+		tenant, "cn-1").Scan(&status, &syncedAt))
+	require.Equal(t, want, status, tenant)
+	require.True(t, syncedAt.Equal(wantAt), tenant)
+}
+
+// TestMarkStatusTenantIsolationAndNoop 驗證 MarkStatus 只更新目標 tenant，且不存在的 ID 為 no-op。
+func TestMarkStatusTenantIsolationAndNoop(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		require.NoError(t, s.DeleteTenant(ctx, "t-a"))
+		require.NoError(t, s.DeleteTenant(ctx, "t-b"))
+	})
+	seed := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	seedMarkStatusNotes(t, s, ctx, seed)
+	at := seed.Add(time.Hour)
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.MarkStatus(ctx, tx, "t-a", "CREDIT_NOTES", "cn-1", "VOIDED", at)
+	}))
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.MarkStatus(ctx, tx, "t-a", "CREDIT_NOTES", "missing", "VOIDED", at)
+	}))
+	assertMarkStatus(t, s, ctx, "t-a", "VOIDED", at)
+	assertMarkStatus(t, s, ctx, "t-b", "AUTHORISED", seed)
+}
+
+// TestGetLastSyncAtByTenantUsesIdle 驗證只取 status='idle' 的 last_run_at，忽略更晚的 failed。
+func TestGetLastSyncAtByTenantUsesIdle(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, s.DeleteTenant(ctx, "t-last-sync")) })
+	idleAt := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	failedAt := idleAt.Add(time.Hour)
+	require.NoError(t, s.UpsertSyncStateWithoutTx(ctx, SyncState{
+		TenantID: "t-last-sync", Entity: "INVOICE", LastRunAt: &idleAt, Status: "idle",
+	}))
+	require.NoError(t, s.UpsertSyncStateWithoutTx(ctx, SyncState{
+		TenantID: "t-last-sync", Entity: "CONTACT", LastRunAt: &failedAt, Status: "failed",
+	}))
+	got, err := s.GetLastSyncAtByTenant(ctx)
+	require.NoError(t, err)
+	at, ok := got["t-last-sync"]
+	require.True(t, ok, "應回傳 idle 的 tenant")
+	require.True(t, at.Equal(idleAt), "應取 idle 時間而非較晚的 failed")
 }

@@ -78,6 +78,7 @@ type Contact struct {
 	ContactID     string
 	Name          *string
 	Status        *string
+	AccountNumber *string
 	XeroUpdatedAt *time.Time
 	SyncedAt      time.Time
 }
@@ -90,25 +91,30 @@ type Account struct {
 	Name          *string
 	Type          *string
 	Status        *string
+	Description   *string
 	XeroUpdatedAt *time.Time
 	SyncedAt      time.Time
 }
 
 // DB row: xero_invoices；金額以字串進出 DECIMAL(18,4)。
 type Invoice struct {
-	TenantID      string
-	InvoiceID     string
-	Type          *string
-	Number        *string
-	ContactID     *string
-	Status        *string
-	Date          *time.Time
-	DueDate       *time.Time
-	Total         string
-	AmountDue     string
-	Currency      *string
-	XeroUpdatedAt *time.Time
-	SyncedAt      time.Time
+	TenantID       string
+	InvoiceID      string
+	Type           *string
+	Number         *string
+	Reference      *string
+	ContactID      *string
+	Status         *string
+	Date           *time.Time
+	DueDate        *time.Time
+	Total          string
+	AmountPaid     string
+	AmountCredited string
+	AmountDue      string
+	Currency       *string
+	LineItems      []byte
+	XeroUpdatedAt  *time.Time
+	SyncedAt       time.Time
 }
 
 // DB row: xero_credit_notes；結構同 invoice 另加 remaining_credit。
@@ -117,6 +123,7 @@ type CreditNote struct {
 	CreditNoteID    string
 	Type            *string
 	Number          *string
+	Reference       *string
 	ContactID       *string
 	Status          *string
 	Date            *time.Time
@@ -125,6 +132,7 @@ type CreditNote struct {
 	AmountDue       string
 	RemainingCredit string
 	Currency        *string
+	LineItems       []byte
 	XeroUpdatedAt   *time.Time
 	SyncedAt        time.Time
 }
@@ -133,6 +141,7 @@ type CreditNote struct {
 type Payment struct {
 	TenantID      string
 	PaymentID     string
+	InvoiceID     *string
 	InvoiceNumber *string
 	ContactID     *string
 	Amount        string

@@ -11,7 +11,7 @@ import (
 func TestBulkStatement(t *testing.T) {
 	singles := []string{upsertContactSQL, upsertAccountSQL, upsertInvoiceSQL,
 		upsertCreditNoteSQL, upsertPaymentSQL}
-	wantCols := []int{6, 8, 13, 14, 9}
+	wantCols := []int{7, 9, 17, 16, 10}
 	for i, single := range singles {
 		require.Contains(t, single, "\nON DUPLICATE KEY UPDATE")
 		tail := single[strings.Index(single, "\nON DUPLICATE KEY UPDATE"):]

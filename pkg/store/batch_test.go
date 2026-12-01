@@ -38,6 +38,8 @@ func TestApplyBatchIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	cursor := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	b := testBatch(cursor)
+	// 正式流程由 Runner.Run 先建立 sync_state 列，這裡照做。
+	require.NoError(t, s.MarkSyncRunning(ctx, "t1", "INVOICE"))
 	require.NoError(t, s.ApplyBatch(ctx, b))
 	require.NoError(t, s.ApplyBatch(ctx, b))
 
@@ -56,6 +58,8 @@ func TestApplyBatchRollbackKeepsCursor(t *testing.T) {
 	_, err := s.db.ExecContext(ctx, "SET SESSION sql_mode='STRICT_TRANS_TABLES'")
 	require.NoError(t, err)
 	t1 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	// 正式流程由 Runner.Run 先建立 sync_state 列，這裡照做。
+	require.NoError(t, s.MarkSyncRunning(ctx, "t1", "INVOICE"))
 	require.NoError(t, s.ApplyBatch(ctx, testBatch(t1)))
 
 	t2 := t1.Add(time.Hour)
@@ -75,10 +79,12 @@ func TestUpsertSyncStateKeepsCursorWhenNil(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	t1 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	// 正式流程由 Runner.Run 先建立 sync_state 列，這裡照做。
+	require.NoError(t, s.MarkSyncRunning(ctx, "t1", "INVOICE"))
 	require.NoError(t, s.ApplyBatch(ctx, testBatch(t1)))
 
-	// 只有資料、沒有新水位的批次不得清空既有 cursor。
-	b := Batch{TenantID: "t1", Entity: "INVOICE", Contacts: []Contact{
+	// 只有資料、沒有新水位的批次不得清空既有 cursor；IsFinalFlush=true 才會走 UpsertSyncState。
+	b := Batch{TenantID: "t1", Entity: "INVOICE", IsFinalFlush: true, Contacts: []Contact{
 		{TenantID: "t1", ContactID: "c-3", SyncedAt: time.Now().UTC()},
 	}}
 	require.NoError(t, s.ApplyBatch(ctx, b))
@@ -87,12 +93,15 @@ func TestUpsertSyncStateKeepsCursorWhenNil(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, st.CursorTime)
 	require.True(t, st.CursorTime.Equal(t1), "nil cursor 不得清空既有水位")
+	// status 由 running 變 idle，證明確實走了 UpsertSyncState（UpdateCursor 不會動 status）。
+	require.Equal(t, "idle", st.Status)
 }
 
 func TestUpsertSyncStateFillsNullCursor(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	// 先寫資料但不帶 cursor，模擬月度回補建立的 sync_state 列（cursor 為 NULL）。
+	// 由 MarkSyncRunning 建立 sync_state 列（cursor 為 NULL），模擬正式流程 Runner.Run 先建立列的前置步驟。
+	require.NoError(t, s.MarkSyncRunning(ctx, "t1", "INVOICE"))
 	require.NoError(t, s.ApplyBatch(ctx, Batch{TenantID: "t1", Entity: "INVOICE", Contacts: []Contact{
 		{TenantID: "t1", ContactID: "c-1", SyncedAt: time.Now().UTC()},
 	}}))
@@ -101,12 +110,17 @@ func TestUpsertSyncStateFillsNullCursor(t *testing.T) {
 	require.Nil(t, pre.CursorTime)
 
 	t1 := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, s.ApplyBatch(ctx, testBatch(t1)))
+	// IsFinalFlush=true 才會走 UpsertSyncState，實際驗證 IF(VALUES(cursor_time) IS NULL, ...) 的填充分支。
+	final := testBatch(t1)
+	final.IsFinalFlush = true
+	require.NoError(t, s.ApplyBatch(ctx, final))
 
 	st, err := s.GetSyncState(ctx, "t1", "INVOICE")
 	require.NoError(t, err)
 	require.NotNil(t, st.CursorTime)
 	require.True(t, st.CursorTime.Equal(t1), "既有 cursor 為 NULL 時應直接採用新值")
+	// status 由 running 變 idle，證明確實走了 UpsertSyncState（UpdateCursor 不會動 status）。
+	require.Equal(t, "idle", st.Status)
 }
 
 // TestApplyBatchBulkChunks 驗證超過 bulkUpsertRows 的批次可跨塊寫入，

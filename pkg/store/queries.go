@@ -94,6 +94,14 @@ INSERT INTO webhook_events (
 ) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE event_id = event_id`
 
+// markWebhookEventsProcessedSQL 只標記 received_at <= upTo 且尚未處理的事件，
+// 避免把 job 處理期間新到的事件一起標記。
+const markWebhookEventsProcessedSQL = `
+UPDATE webhook_events
+SET processed_at = ?
+WHERE tenant_id = ? AND entity = ? AND xero_id = ?
+  AND processed_at IS NULL AND received_at <= ?`
+
 const enqueueSyncJobSQL = `
 INSERT INTO sync_jobs (
 	tenant_id, entity, xero_id, reason, status, created_at, finished_at
@@ -131,52 +139,59 @@ INSERT INTO failed_sync_jobs (
 
 const upsertContactSQL = `
 INSERT INTO xero_contacts (
-	tenant_id, contact_id, name, status, xero_updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?)
+	tenant_id, contact_id, name, status, account_number, xero_updated_at, synced_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
 	name = VALUES(name),
 	status = VALUES(status),
+	account_number = VALUES(account_number),
 	xero_updated_at = VALUES(xero_updated_at),
 	synced_at = VALUES(synced_at)`
 
 const upsertAccountSQL = `
 INSERT INTO xero_accounts (
-	tenant_id, account_id, code, name, type, status, xero_updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	tenant_id, account_id, code, name, type, status, description, xero_updated_at, synced_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
 	code = VALUES(code),
 	name = VALUES(name),
 	type = VALUES(type),
 	status = VALUES(status),
+	description = VALUES(description),
 	xero_updated_at = VALUES(xero_updated_at),
 	synced_at = VALUES(synced_at)`
 
 const upsertInvoiceSQL = `
 INSERT INTO xero_invoices (
-	tenant_id, invoice_id, type, number, contact_id, status, date, due_date,
-	total, amount_due, currency, xero_updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	tenant_id, invoice_id, type, number, reference, contact_id, status, date, due_date,
+	total, amount_paid, amount_credited, amount_due, currency, line_items, xero_updated_at, synced_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
 	type = VALUES(type),
 	number = VALUES(number),
+	reference = VALUES(reference),
 	contact_id = VALUES(contact_id),
 	status = VALUES(status),
 	date = VALUES(date),
 	due_date = VALUES(due_date),
 	total = VALUES(total),
+	amount_paid = VALUES(amount_paid),
+	amount_credited = VALUES(amount_credited),
 	amount_due = VALUES(amount_due),
 	currency = VALUES(currency),
+	line_items = IF(VALUES(line_items) IS NULL, line_items, VALUES(line_items)),
 	xero_updated_at = VALUES(xero_updated_at),
 	synced_at = VALUES(synced_at)`
 
 const upsertCreditNoteSQL = `
 INSERT INTO xero_credit_notes (
-	tenant_id, credit_note_id, type, number, contact_id, status, date, due_date,
-	total, amount_due, remaining_credit, currency, xero_updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	tenant_id, credit_note_id, type, number, reference, contact_id, status, date, due_date,
+	total, amount_due, remaining_credit, currency, line_items, xero_updated_at, synced_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
 	type = VALUES(type),
 	number = VALUES(number),
+	reference = VALUES(reference),
 	contact_id = VALUES(contact_id),
 	status = VALUES(status),
 	date = VALUES(date),
@@ -185,15 +200,17 @@ ON DUPLICATE KEY UPDATE
 	amount_due = VALUES(amount_due),
 	remaining_credit = VALUES(remaining_credit),
 	currency = VALUES(currency),
+	line_items = IF(VALUES(line_items) IS NULL, line_items, VALUES(line_items)),
 	xero_updated_at = VALUES(xero_updated_at),
 	synced_at = VALUES(synced_at)`
 
 const upsertPaymentSQL = `
 INSERT INTO xero_payments (
-	tenant_id, payment_id, invoice_number, contact_id, amount, date, status,
+	tenant_id, payment_id, invoice_id, invoice_number, contact_id, amount, date, status,
 	xero_updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
+	invoice_id = VALUES(invoice_id),
 	invoice_number = VALUES(invoice_number),
 	contact_id = VALUES(contact_id),
 	amount = VALUES(amount),
@@ -201,6 +218,15 @@ ON DUPLICATE KEY UPDATE
 	status = VALUES(status),
 	xero_updated_at = VALUES(xero_updated_at),
 	synced_at = VALUES(synced_at)`
+
+const markInvoiceStatusSQL = `
+UPDATE xero_invoices SET status = ?, synced_at = ? WHERE tenant_id = ? AND invoice_id = ?`
+
+const markCreditNoteStatusSQL = `
+UPDATE xero_credit_notes SET status = ?, synced_at = ? WHERE tenant_id = ? AND credit_note_id = ?`
+
+const markPaymentStatusSQL = `
+UPDATE xero_payments SET status = ?, synced_at = ? WHERE tenant_id = ? AND payment_id = ?`
 
 // UpsertTenant 全欄 upsert；token 輪換請用 UpdateTenantTokens，或先 GetTenant 再整筆寫回，
 // 避免零值覆寫 tenant_name／scopes／auth_status／created_at。
@@ -364,6 +390,18 @@ func (s *Store) InsertWebhookEvent(ctx context.Context, tx *sql.Tx, e WebhookEve
 	return n == 0, nil
 }
 
+// MarkWebhookEventsProcessed 標記「已處理」的事件；只標 received_at <= upTo 的列。
+// at 為寫入的處理時間（由呼叫端提供，便於測試）；沒有對應列時 UPDATE 0 列，屬正常 no-op。
+func (s *Store) MarkWebhookEventsProcessed(ctx context.Context, tx *sql.Tx,
+	tenantID, entity, xeroID string, at, upTo time.Time) error {
+	_, err := tx.ExecContext(ctx, markWebhookEventsProcessedSQL,
+		at, tenantID, entity, xeroID, upTo)
+	if err != nil {
+		return fmt.Errorf("標記 webhook_events 已處理 %s/%s/%s: %w", tenantID, entity, xeroID, err)
+	}
+	return nil
+}
+
 // EnqueueSyncJob 依 (tenant_id, entity, xero_id) 去重入列，重送時刷新為 pending。
 // done/failed 後再收到同資源新事件屬正常重排，故刻意復活為 pending；重複執行由冪等 upsert 吸收。
 func (s *Store) EnqueueSyncJob(ctx context.Context, tx *sql.Tx, j SyncJob) error {
@@ -379,7 +417,7 @@ func (s *Store) EnqueueSyncJob(ctx context.Context, tx *sql.Tx, j SyncJob) error
 // production 由 bulk 版本使用，單列版本保留給單筆補寫／測試。
 func (s *Store) UpsertContact(ctx context.Context, tx *sql.Tx, c Contact) error {
 	_, err := tx.ExecContext(ctx, upsertContactSQL,
-		c.TenantID, c.ContactID, c.Name, c.Status, c.XeroUpdatedAt, c.SyncedAt)
+		c.TenantID, c.ContactID, c.Name, c.Status, c.AccountNumber, c.XeroUpdatedAt, c.SyncedAt)
 	if err != nil {
 		return fmt.Errorf("upsert contact %s: %w", c.ContactID, err)
 	}
@@ -390,7 +428,8 @@ func (s *Store) UpsertContact(ctx context.Context, tx *sql.Tx, c Contact) error 
 // production 由 bulk 版本使用，單列版本保留給單筆補寫／測試。
 func (s *Store) UpsertAccount(ctx context.Context, tx *sql.Tx, a Account) error {
 	_, err := tx.ExecContext(ctx, upsertAccountSQL,
-		a.TenantID, a.AccountID, a.Code, a.Name, a.Type, a.Status, a.XeroUpdatedAt, a.SyncedAt)
+		a.TenantID, a.AccountID, a.Code, a.Name, a.Type, a.Status, a.Description,
+		a.XeroUpdatedAt, a.SyncedAt)
 	if err != nil {
 		return fmt.Errorf("upsert account %s: %w", a.AccountID, err)
 	}
@@ -401,8 +440,9 @@ func (s *Store) UpsertAccount(ctx context.Context, tx *sql.Tx, a Account) error 
 // production 由 bulk 版本使用，單列版本保留給單筆補寫／測試。
 func (s *Store) UpsertInvoice(ctx context.Context, tx *sql.Tx, inv Invoice) error {
 	_, err := tx.ExecContext(ctx, upsertInvoiceSQL,
-		inv.TenantID, inv.InvoiceID, inv.Type, inv.Number, inv.ContactID, inv.Status,
-		inv.Date, inv.DueDate, amountOrZero(inv.Total), amountOrZero(inv.AmountDue), inv.Currency,
+		inv.TenantID, inv.InvoiceID, inv.Type, inv.Number, inv.Reference, inv.ContactID, inv.Status,
+		inv.Date, inv.DueDate, amountOrZero(inv.Total), amountOrZero(inv.AmountPaid),
+		amountOrZero(inv.AmountCredited), amountOrZero(inv.AmountDue), inv.Currency, inv.LineItems,
 		inv.XeroUpdatedAt, inv.SyncedAt)
 	if err != nil {
 		return fmt.Errorf("upsert invoice %s: %w", inv.InvoiceID, err)
@@ -414,9 +454,9 @@ func (s *Store) UpsertInvoice(ctx context.Context, tx *sql.Tx, inv Invoice) erro
 // production 由 bulk 版本使用，單列版本保留給單筆補寫／測試。
 func (s *Store) UpsertCreditNote(ctx context.Context, tx *sql.Tx, cn CreditNote) error {
 	_, err := tx.ExecContext(ctx, upsertCreditNoteSQL,
-		cn.TenantID, cn.CreditNoteID, cn.Type, cn.Number, cn.ContactID, cn.Status,
+		cn.TenantID, cn.CreditNoteID, cn.Type, cn.Number, cn.Reference, cn.ContactID, cn.Status,
 		cn.Date, cn.DueDate, amountOrZero(cn.Total), amountOrZero(cn.AmountDue),
-		amountOrZero(cn.RemainingCredit), cn.Currency, cn.XeroUpdatedAt, cn.SyncedAt)
+		amountOrZero(cn.RemainingCredit), cn.Currency, cn.LineItems, cn.XeroUpdatedAt, cn.SyncedAt)
 	if err != nil {
 		return fmt.Errorf("upsert credit_note %s: %w", cn.CreditNoteID, err)
 	}
@@ -427,12 +467,41 @@ func (s *Store) UpsertCreditNote(ctx context.Context, tx *sql.Tx, cn CreditNote)
 // production 由 bulk 版本使用，單列版本保留給單筆補寫／測試。
 func (s *Store) UpsertPayment(ctx context.Context, tx *sql.Tx, p Payment) error {
 	_, err := tx.ExecContext(ctx, upsertPaymentSQL,
-		p.TenantID, p.PaymentID, p.InvoiceNumber, p.ContactID, amountOrZero(p.Amount), p.Date,
-		p.Status, p.XeroUpdatedAt, p.SyncedAt)
+		p.TenantID, p.PaymentID, p.InvoiceID, p.InvoiceNumber, p.ContactID, amountOrZero(p.Amount),
+		p.Date, p.Status, p.XeroUpdatedAt, p.SyncedAt)
 	if err != nil {
 		return fmt.Errorf("upsert payment %s: %w", p.PaymentID, err)
 	}
 	return nil
+}
+
+// MarkStatus 只更新指定實體的 status 與 synced_at；列不存在時 no-op。
+func (s *Store) MarkStatus(ctx context.Context, tx *sql.Tx, tenantID, entity, xeroID, status string, at time.Time) error {
+	switch entity {
+	case "INVOICES":
+		if _, err := tx.ExecContext(ctx, markInvoiceStatusSQL, status, at, tenantID, xeroID); err != nil {
+			return fmt.Errorf("更新狀態 %s/%s: %w", entity, xeroID, err)
+		}
+	case "CREDIT_NOTES":
+		if _, err := tx.ExecContext(ctx, markCreditNoteStatusSQL, status, at, tenantID, xeroID); err != nil {
+			return fmt.Errorf("更新狀態 %s/%s: %w", entity, xeroID, err)
+		}
+	case "PAYMENTS":
+		if _, err := tx.ExecContext(ctx, markPaymentStatusSQL, status, at, tenantID, xeroID); err != nil {
+			return fmt.Errorf("更新狀態 %s/%s: %w", entity, xeroID, err)
+		}
+	default:
+		return fmt.Errorf("更新狀態 %s/%s: 不支援的實體", entity, xeroID)
+	}
+	return nil
+}
+
+// MarkDeleted 把實體標記為 DELETED（single get 404 的安全網）。
+// 只支援 invoices、credit_notes 與 payments；其他 entity 回錯。
+func (s *Store) MarkDeleted(ctx context.Context, tenantID, entity, xeroID string) error {
+	return s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.MarkStatus(ctx, tx, tenantID, entity, xeroID, "DELETED", time.Now().UTC())
+	})
 }
 
 // GetPendingSyncJobs 取出待處理 job（依建立時間排序）；limit <= 0 時採預設上限 100，需要更多請明確指定。
@@ -535,6 +604,7 @@ WHERE tenant_id = ? AND entity = ?`
 
 // UpdateCursor 只更新 cursor_time，不更新 status 和 last_run_at。
 // 用於中間 flush，讓 sync_state 記錄進度但不改變狀態。
+// 前置條件：帶 cursor 的中間 flush 前，sync_state 列必須已存在（Runner.Run／RunBatch 會先呼叫 MarkSyncRunning）。
 func (s *Store) UpdateCursor(ctx context.Context, tx *sql.Tx, tenantID, entity string, cursor *time.Time) error {
 	_, err := tx.ExecContext(ctx, updateCursorSQL, cursor, cursor, cursor, tenantID, entity)
 	if err != nil {
@@ -645,7 +715,7 @@ func (s *Store) ListAllTenants(ctx context.Context) ([]Tenant, error) {
 const lastSyncAtByTenantSQL = `
 SELECT tenant_id, MAX(last_run_at)
 FROM sync_state
-WHERE status = 'ok' AND last_run_at IS NOT NULL
+WHERE status = 'idle' AND last_run_at IS NOT NULL
 GROUP BY tenant_id`
 
 // GetLastSyncAtByTenant 查詢各 tenant 最後一次成功同步時間；回傳 map[tenantID]lastRunAt。

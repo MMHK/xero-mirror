@@ -87,22 +87,24 @@ func upsertBulk[T any](ctx context.Context, tx *sql.Tx, table, singleSQL string,
 // bulkUpsertContacts 以多列 upsert 寫入 contact；空 slice 直接回 nil。
 func (s *Store) bulkUpsertContacts(ctx context.Context, tx *sql.Tx, rows []Contact) error {
 	return upsertBulk(ctx, tx, "contact", upsertContactSQL, rows, func(c Contact) []any {
-		return []any{c.TenantID, c.ContactID, c.Name, c.Status, c.XeroUpdatedAt, c.SyncedAt}
+		return []any{c.TenantID, c.ContactID, c.Name, c.Status, c.AccountNumber, c.XeroUpdatedAt, c.SyncedAt}
 	})
 }
 
 // bulkUpsertAccounts 以多列 upsert 寫入 account；空 slice 直接回 nil。
 func (s *Store) bulkUpsertAccounts(ctx context.Context, tx *sql.Tx, rows []Account) error {
 	return upsertBulk(ctx, tx, "account", upsertAccountSQL, rows, func(a Account) []any {
-		return []any{a.TenantID, a.AccountID, a.Code, a.Name, a.Type, a.Status, a.XeroUpdatedAt, a.SyncedAt}
+		return []any{a.TenantID, a.AccountID, a.Code, a.Name, a.Type, a.Status, a.Description,
+			a.XeroUpdatedAt, a.SyncedAt}
 	})
 }
 
 // bulkUpsertInvoices 以多列 upsert 寫入 invoice；空 slice 直接回 nil。
 func (s *Store) bulkUpsertInvoices(ctx context.Context, tx *sql.Tx, rows []Invoice) error {
 	return upsertBulk(ctx, tx, "invoice", upsertInvoiceSQL, rows, func(inv Invoice) []any {
-		return []any{inv.TenantID, inv.InvoiceID, inv.Type, inv.Number, inv.ContactID, inv.Status,
-			inv.Date, inv.DueDate, amountOrZero(inv.Total), amountOrZero(inv.AmountDue), inv.Currency,
+		return []any{inv.TenantID, inv.InvoiceID, inv.Type, inv.Number, inv.Reference, inv.ContactID, inv.Status,
+			inv.Date, inv.DueDate, amountOrZero(inv.Total), amountOrZero(inv.AmountPaid),
+			amountOrZero(inv.AmountCredited), amountOrZero(inv.AmountDue), inv.Currency, inv.LineItems,
 			inv.XeroUpdatedAt, inv.SyncedAt}
 	})
 }
@@ -110,16 +112,16 @@ func (s *Store) bulkUpsertInvoices(ctx context.Context, tx *sql.Tx, rows []Invoi
 // bulkUpsertCreditNotes 以多列 upsert 寫入 credit note；空 slice 直接回 nil。
 func (s *Store) bulkUpsertCreditNotes(ctx context.Context, tx *sql.Tx, rows []CreditNote) error {
 	return upsertBulk(ctx, tx, "credit_note", upsertCreditNoteSQL, rows, func(cn CreditNote) []any {
-		return []any{cn.TenantID, cn.CreditNoteID, cn.Type, cn.Number, cn.ContactID, cn.Status,
+		return []any{cn.TenantID, cn.CreditNoteID, cn.Type, cn.Number, cn.Reference, cn.ContactID, cn.Status,
 			cn.Date, cn.DueDate, amountOrZero(cn.Total), amountOrZero(cn.AmountDue),
-			amountOrZero(cn.RemainingCredit), cn.Currency, cn.XeroUpdatedAt, cn.SyncedAt}
+			amountOrZero(cn.RemainingCredit), cn.Currency, cn.LineItems, cn.XeroUpdatedAt, cn.SyncedAt}
 	})
 }
 
 // bulkUpsertPayments 以多列 upsert 寫入 payment；空 slice 直接回 nil。
 func (s *Store) bulkUpsertPayments(ctx context.Context, tx *sql.Tx, rows []Payment) error {
 	return upsertBulk(ctx, tx, "payment", upsertPaymentSQL, rows, func(p Payment) []any {
-		return []any{p.TenantID, p.PaymentID, p.InvoiceNumber, p.ContactID, amountOrZero(p.Amount),
+		return []any{p.TenantID, p.PaymentID, p.InvoiceID, p.InvoiceNumber, p.ContactID, amountOrZero(p.Amount),
 			p.Date, p.Status, p.XeroUpdatedAt, p.SyncedAt}
 	})
 }
