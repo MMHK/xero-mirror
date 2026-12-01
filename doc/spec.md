@@ -72,7 +72,8 @@ Xero webhook ─► POST /webhook ─驗簽─┬ 簽章錯 → 401
                      webhook_events（resourceId+eventDate 去重）＋ sync_jobs（待辦入列）
                                           ├─► SyncJobQueue（背景 poll sync_jobs）
                                           │    ├─ 按 (tenant, entity) 分組
-                                          │    ├─ 支援 IDs → RunBatch（Invoices／Contacts）
+                                          │    ├─ reason=webhook:status:* → MarkStatus（只改 status，不呼叫 Xero）
+                                          │    ├─ 支援 IDs → RunBatch（Invoices／Contacts；Invoices 缺 ID 逐筆補抓）
                                           │    └─ 不支援 IDs → RunSingle 逐筆（其餘實體）
 
 cron／sync 手動／--month ─► Runner.RunAllIncremental／RunAllMonth
@@ -80,12 +81,21 @@ cron／sync 手動／--month ─► Runner.RunAllIncremental／RunAllMonth
                           Runner.Run(ctx, tenantID, entity, Window)
                                           ├─► pkg/xero（分頁、限流、429 退避、token refresh）
                                           ▼
-                     pkg/store（每 chunk 一個交易：該 chunk 實體 upsert ＋ sync_state 水位）
+                     pkg/store（每 chunk 一個交易：該 chunk 實體 upsert；水位只在 final flush）
                                           ▼
                                         MySQL
 ```
 
-**分塊寫入**：`Runner.Run`／`RunBatch` 每累積 `writeChunkRows = 500` 列就 `ApplyBatch` 一次（該 chunk 不帶水位）；全部頁完成後再 flush 一次，僅此時帶入本輪水位。中途失敗可能留下先前的 chunk，但 `sync_state.cursor_time` 不動，重跑以冪等 upsert 覆蓋。
+**分塊寫入**：`Runner.Run`／`RunBatch` 每累積 `writeChunkRows = 500` 列就 `ApplyBatch` 一次。**單查詢實體**的中間 flush 會帶 `maxAt - 1 秒` cursor（cursor 模式；month／batch 不帶），且只更新 `cursor_time`，不動 `status`／`last_run_at`；**多查詢實體（credit notes）**的中途 flush 一律不帶 cursor。全部頁完成後再 flush 一次，僅此時帶入本輪水位並寫回 `status = 'idle'`；若資料量剛好是 `writeChunkRows` 整數倍、最後一頁已在中途 flush 寫完，改由 `UpsertSyncStateWithoutTx` 收尾 `status = 'idle'`，避免空批次被 `ApplyBatch` 略過而卡在 `running`。
+
+**中途失敗的水位**：單查詢實體的 cursor 已推進到最後一個成功 chunk，重跑從該水位續抓；多查詢實體（credit notes）則完全不推進，停在上一輪水位（最多重抓整輪，靠 `ON DUPLICATE KEY UPDATE` 冪等覆蓋）。
+
+**多查詢實體**：credit notes 每次 `Run` 會依序跑主查詢、`where=Status=="VOIDED"`、`where=Status=="DELETED"` 三支查詢，共用同一個累積器。為避免後續查詢回傳較舊的列被中途水位跳過，**多查詢實體的中途 flush 一律不帶水位，只有 final flush 推進一次 cursor**；`RunBatch` 與 `RunSingle` 亦不推進水位。
+
+**DRAFT 過濾**：`mapping` 階段丟棄 `status = DRAFT` 的 invoice／credit note，不寫入 mirror。兩個判斷用的是不同計數，不可混用：
+
+- **分頁終止**：用**原始回應筆數** `n`（未濾 DRAFT 前），否則會提早結束分頁。
+- **idle 收尾**：用 `mapped`（實際寫入列數）；`mapped == 0` 時走 `UpsertSyncStateWithoutTx` 把 `status` 從 `running` 收成 `idle`，避免整輪都是 DRAFT 時卡在 `running`。
 
 **同步核心契約**
 
@@ -95,7 +105,12 @@ func (r *Runner) Run(ctx context.Context, tenantID string, entity Entity, w Wind
 
 // 批量抓取多個 entry IDs（用於 SyncJobQueue 處理支援 batch IDs 的實體）。
 // 只支援有 IDs 參數的端點（Invoices、Contacts）；不支援的端點回錯誤。
+// Invoices 的回應若缺少請求中的 ID，會逐筆走 single get 補抓，404 → 標記 DELETED。
 func (r *Runner) RunBatch(ctx context.Context, tenantID string, entity Entity, ids []string) error
+
+// 單筆抓取（single get）；用於不支援批量 IDs 的實體與 RunBatch 的缺 ID 補抓。
+// 404 對 invoices／credit notes／payments 視為已刪除 → MarkDeleted；不推進 cursor。
+func (r *Runner) RunSingle(ctx context.Context, tenantID string, entity Entity, id string) error
 
 // 全部 active tenant 的入口：sync（無 --month）與 cron 都走 RunAllIncremental，
 // sync --month YYYY-MM 走 RunAllMonth；以 tenant 為失敗計數單位。
@@ -109,7 +124,7 @@ func (r *Runner) RunAllMonth(ctx context.Context, start, end time.Time) error
 | Month | `MonthStart` / `MonthEnd *time.Time`（該月 00:00 起、下月 00:00 止，UTC，半開區間；必須成對，且與 `Cursor` 互斥） | 端點支援日期篩選時以區間回補（`/Invoices` 用 `where=Date>=DateTime(y,m,d)&&Date<DateTime(...)`），配合冪等 upsert |
 | Batch IDs | `ids []string`（由 SyncJobQueue 從 sync_jobs 拉取並按 entity 分組的去重 entry IDs） | `?IDs=uuid1,uuid2,...`（URL 長度限制約 40 個，超過需分批） |
 
-**Window 退化規則**：月度視窗不是通用規則。`/Accounts`、`/Contacts` **不支援**日期區間過濾，對這兩者 Month 視窗退化為**全量 fetch + 冪等 upsert**，語意等同一次全量重跑（結果必須與全量 sync 相同）；日期欄位要用 `Date` 還是 `UpdatedDateUTC`，一律依端點能力決定，不得假設兩者皆可用。
+**Window 退化規則**：月度視窗在本版五個實體都已啟用，但**欄位依端點能力不同**：`/Invoices`、`/CreditNotes`、`/Payments` 用 `Date`；`/Contacts`、`/Accounts` 無 `Date` 欄位，改用 `UpdatedDateUTC`。不得假設兩者可互換。若日後新增不支援日期篩選的端點，其 Month 視窗才退化為**全量 fetch + 冪等 upsert**（結果必須與全量 sync 相同）。`/Accounts` 的 **cursor 增量**仍不支援 `If-Modified-Since`，每次都是全量。
 
 **規則**
 
@@ -131,23 +146,27 @@ Schema 唯一來源是 `pkg/store/migrations/` 的編號 DDL（`NNN_name.up.sql`
 | `xero_tenants` | `tenant_id` | — | `tenant_name`、`access_token_enc`、`refresh_token_enc`、`token_expiry`、`scopes`、`auth_status`、`day_limit_remaining`、`minute_limit_remaining`、`app_minute_limit_remaining`、`rate_limit_snapshot_at`、`updated_at` |
 | `sync_state` | `(tenant_id, entity)` | — | `cursor_time`、`last_run_at`、`status`、`last_error` |
 | `webhook_events` | `event_id` | — | `tenant_id`、`entity`、`xero_id`、`event_date`、`received_at`、`processed_at` |
-| `sync_jobs` | `id`（自增） | — | `tenant_id`、`entity`、`xero_id`、`reason`、`status`、`created_at`、`finished_at` |
-| `xero_invoices` | `(tenant_id, invoice_id)` | `GET /Invoices` | `type`、`number`、`contact_id`、`status`、`date`、`due_date`、`total`、`amount_due`、`currency` |
-| `xero_credit_notes` | `(tenant_id, credit_note_id)` | `GET /CreditNotes` | 同 invoices 結構，另加 `remaining_credit` |
-| `xero_payments` | `(tenant_id, payment_id)` | `GET /Payments` | `invoice_number`、`contact_id`、`amount`、`date`、`status` |
-| `xero_contacts` | `(tenant_id, contact_id)` | `GET /Contacts` | `name`、`status` |
-| `xero_accounts` | `(tenant_id, account_id)` | `GET /Accounts` | `code`、`name`、`type`、`status` |
+| `sync_jobs` | `id`（自增） | — | `tenant_id`、`entity`、`xero_id`、`reason`、`status`（恆為 `pending`）、`last_error`（保留，目前未寫入）、`created_at`、`finished_at`（保留，目前未寫入）；成功即刪列、失敗移至 `failed_sync_jobs` |
+| `failed_sync_jobs` | `id`（自增） | — | `tenant_id`、`entity`、`xero_id`、`reason`、`last_error`、`failed_at`；不設唯一鍵，允許同資源多次失敗 |
+| `xero_invoices` | `(tenant_id, invoice_id)` | `GET /Invoices` | `type`、`number`、`reference`、`contact_id`、`status`、`date`、`due_date`、`total`、`amount_due`、`amount_paid`、`amount_credited`、`currency`、`line_items`(JSON)；查詢索引 `idx_invoices_type_number`／`idx_invoices_contact_status`／`idx_invoices_date` |
+| `xero_credit_notes` | `(tenant_id, credit_note_id)` | `GET /CreditNotes` | `type`、`number`、`reference`、`contact_id`、`status`、`date`、`due_date`、`total`、`amount_due`、`remaining_credit`、`currency`、`line_items`(JSON)；**沒有** `amount_paid`／`amount_credited`（這兩欄只屬 invoices）；查詢索引 `idx_credit_notes_type_number`／`idx_credit_notes_contact_status`／`idx_credit_notes_date` |
+| `xero_payments` | `(tenant_id, payment_id)` | `GET /Payments` | `invoice_id`、`invoice_number`、`contact_id`、`amount`、`date`、`status`；索引 `idx_payments_invoice_number`／`idx_payments_invoice` |
+| `xero_contacts` | `(tenant_id, contact_id)` | `GET /Contacts` | `name`、`account_number`、`status`；索引 `idx_contacts_name` |
+| `xero_accounts` | `(tenant_id, account_id)` | `GET /Accounts` | `code`、`name`、`type`、`status`、`description`；索引 `idx_accounts_code` |
 
 **強制**
 
+- 上表欄位由 migration `0014`–`0019` 落地（索引 `0014`；invoices `0015`；credit notes `0016`；contacts `0017`；accounts `0018`；payments `0019`）。`line_items` 為 `JSON NULL`，存 Xero 原始 line items 陣列，回應未帶時**不覆寫**既有值。
 - 每張實體表必含 `synced_at`（本地寫入時間）與 `xero_updated_at`（Xero `UpdatedDateUTC`）；上表為省版面未逐列列出。
 - 金額保留 Xero 回傳字串，加總／比較用十進位字串或整數最小單位，**禁 `float64`**。
-- 軟刪除只鏡射 `STATUS`（`DELETED` / `ARCHIVED`），**不得**因 API 沒回傳就 `DELETE` 本地列。
+- 軟刪除只鏡射 Xero 原生狀態（`DELETED` / `VOIDED` / `ARCHIVED`），**不得**因 API 沒回傳就 `DELETE` 本地列；`DRAFT` 永不寫入 mirror。
+- `xero_contacts.status` 來源是 Xero 的 `ContactStatus`（DTO tag 為 `json:"ContactStatus"`），不是 `Status`。
 - `sync_state.status` 列舉值固定為 `idle` / `running` / `failed` / `auth_required`；`auth_required` 目前為**保留值**（未實作寫入），授權失效由 `xero_tenants.auth_status` 表達、`ListTenants` 只列 `active` 來跳過，**不得**把 refresh 回傳的 `invalid_grant` 直接寫進 entity 級狀態。
 - `sync_state` 狀態機：`idle → running → idle/failed`。`Run` 與 `RunBatch` 開始前呼叫 `MarkSyncRunning`（status='running'、清除 last_error），成功時由 `ApplyBatch` 寫回 `status='idle'` 並更新 `last_run_at`，失敗時由 `defer MarkSyncFailed` 標記 `status='failed'`、記錄 `last_error` 並更新 `last_run_at`。`MarkSyncRunning` 與 `MarkSyncFailed` 不用交易（失敗時資料交易已回滾），且保留 `cursor_time` 不變。
 - `xero_tenants.auth_status` 為 `active` / `auth_required`：refresh 失敗（`invalid_grant`）時只在此標記需重新授權。
 - **權責集中**（§4／§6 共用）：refresh 層**只**寫 `xero_tenants.auth_status`；`sync_state.status` 由同步編排讀 `auth_status` 後投影，任何層都不得直接把 `invalid_grant` 寫進 `sync_state`。
-- `sync_jobs` 去重：唯一鍵 `(tenant_id, entity, xero_id)`（**不含**可變的 `status`），`status` 為可變欄位，入列時用 `ON DUPLICATE KEY UPDATE` 只刷新待辦狀態；`status` 列舉值固定為 `pending` / `running` / `done` / `failed`，webhook 重送不得產生重複 job。
+- `sync_jobs` 去重：唯一鍵 `(tenant_id, entity, xero_id)`（**不含**可變的 `status`），`status` 為可變欄位，入列時用 `ON DUPLICATE KEY UPDATE` 只刷新待辦狀態；webhook 重送不得產生重複 job。
+- `sync_jobs.status` 實際**只寫 `pending`**：處理成功直接刪列，失敗刪列後插入 `failed_sync_jobs`（含 `last_error`、`failed_at`）。`running`／`done`／`failed`／`processing` 只是保留列舉，目前不會寫入，查詢時不可依賴（`sync_jobs` 永遠只剩待辦）。
 
 ### 4.1 Migration 自動套用
 
@@ -174,6 +193,80 @@ Schema 唯一來源是 `pkg/store/migrations/` 的編號 DDL（`NNN_name.up.sql`
 - **Auto reconnect**：Go `database/sql` 內建連線池管理，連線斷線時自動重連、自動剔除壞連線。
 - **硬編碼**：連線池參數是底層基礎設施，不引入 env 變數；需調整時改 `pkg/store/migrate.go` 常數即可。
 
+### 4.3 唯讀查詢契約（給 Laravel）
+
+Laravel（`motors-laravel-9.x`）不經本服務 API，直接以唯讀 DB 連線查 `xero_*` 表。本節是雙方契約，改動同步行為時必須同步本節。
+
+**連線與租戶**
+
+- 建議開一個 **SELECT-only** DB 帳號給 Laravel，本服務仍用讀寫帳號。
+- **所有查詢都必須帶 `tenant_id`**；表為 `(tenant_id, xero_id)` 複合主鍵，缺少 `tenant_id` 會跨租戶掃描且走不到索引。
+
+**狀態語意（tombstone）**
+
+| 狀態 | 是否寫入 mirror | Laravel 查詢 |
+|------|-----------------|--------------|
+| `DRAFT` | ❌ 永不寫入 | 不會出現 |
+| `AUTHORISED` / `PAID` / `SUBMITTED` | ✅ | 納入 |
+| `VOIDED` | ✅（tombstone） | **排除** |
+| `DELETED` | ✅（tombstone） | **排除** |
+| `ARCHIVED`（contacts／accounts） | ✅ | 依情境決定；歸檔聯絡人預設排除 |
+
+- mirror **不刪列**；`DELETED` / `VOIDED` / `ARCHIVED` 都是合法 tombstone，保留單號供對帳。
+- Laravel 的一般查詢要同時排除 `VOIDED` 與 `DELETED`（只排除 `VOIDED` 是舊敘述，已不適用）。
+
+**金額**
+
+- 金額欄位為 `DECIMAL(18,4)`，PHP 以字串讀取，比較／加總用 `bccomp` / `bcadd`，**不要**轉 `float`。
+
+**`line_items`（JSON）**
+
+- 內容是 Xero 原始 line items 陣列（保留 `ItemCode`、`AccountCode`、`Description`、`Item`、`Tracking` 等）。
+- 用 MySQL 8 `JSON_TABLE` 攤平，範例：
+
+```sql
+-- 取不重複 item code
+SELECT DISTINCT jt.item_code
+FROM xero_invoices i
+JOIN JSON_TABLE(i.line_items, '$[*]' COLUMNS (
+       item_code VARCHAR(64) PATH '$.ItemCode'
+     )) AS jt
+WHERE i.tenant_id = ?
+  AND i.status NOT IN ('VOIDED', 'DELETED')
+  AND jt.item_code IS NOT NULL AND jt.item_code <> '';
+
+-- 對帳：取 account code
+SELECT i.invoice_id, i.type, jt.account_code
+FROM xero_invoices i
+JOIN JSON_TABLE(i.line_items, '$[*]' COLUMNS (
+       account_code VARCHAR(32) PATH '$.AccountCode'
+     )) AS jt
+WHERE i.tenant_id = ? AND i.status NOT IN ('VOIDED', 'DELETED');
+```
+
+**`xero_payments` 的 `invoice_id` 語意**
+
+- `invoice_id` 一般指向發票；但 credit payment（`*CREDITPAYMENT`）會存 **`CreditNoteID`**，不是 invoice。
+- `invoice_number` 取自 nested `Invoice.InvoiceNumber`，credit payment 改取 `CreditNote.CreditNoteNumber`；平面 `InvoiceNumber` 只在有值時當 fallback。
+- 需要區分兩者時，請以 `invoice_id` 另查 `xero_invoices` / `xero_credit_notes` 是否存在，本版**不提供** `payment_type` 欄位。
+
+**部署後一次性步驟（人工，不入 migration）**
+
+1. 清理舊草稿列：`DELETE FROM xero_invoices WHERE status = 'DRAFT';`、`DELETE FROM xero_credit_notes WHERE status = 'DRAFT';`
+2. 重置下列實體水位，讓舊列補上新欄位（`reference`、`line_items`、`amount_paid`、`invoice_id` 等）：
+
+```sql
+UPDATE sync_state SET cursor_time = NULL
+WHERE entity IN ('INVOICES', 'CREDIT_NOTES', 'PAYMENTS', 'CONTACTS');
+```
+
+3. 跑一次 `go run . sync` 完整重同步（建議離峰；會消耗較多每日配額）。未執行時 Laravel 會把舊單視為「未付 0」或「無 line items」，屬資料未回填，不是程式錯誤。
+
+**已知限制**
+
+- **webhook job revive 競態（任務 12a）**：`sync_jobs` 的 upsert 會復活處理中的同一列，但 `created_at` 不更新；`finishJob` 以 `id` 無條件刪除，可能把處理期間新到的事件一起刪掉，導致遺失一次更新、`webhook_events.processed_at` 也可能暫停 pending。根治需 `enqueued_at` + compare-and-delete。cron 增量可補上大部分情況，但不保證即時。
+- `line_items` 若某次回應未帶，DB 保留上一次的值（不覆寫），因此少數列可能落後於 Xero 最新內容，直到再次抓到帶 line items 的回應。
+
 ## 5. Xero API 約定（強制）
 
 | 項目 | 約定 |
@@ -195,17 +288,19 @@ Schema 唯一來源是 `pkg/store/migrations/` 的編號 DDL（`NNN_name.up.sql`
 
 | 端點 | 分頁 | 增量／篩選方式 | 批量 IDs | 備註 |
 |------|------|----------------|----------|------|
-| `GET /Invoices` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)` | ✅ `?IDs=uuid1,uuid2,...`（約 40 個/請求） | 主力實體 |
-| `GET /CreditNotes` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)` | ❌ 不支援 | 無批量參數，只能逐個或全量；2026-11-17 官方文件核對，程式已啟用 `If-Modified-Since` 與月度 `Date` 過濾 |
-| `GET /Payments` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)` | ❌ 不支援 `IDs`，可用 `where=PaymentID=guid("...") OR ...` | OR 條件有長度限制；2026-11-17 官方文件核對，程式已啟用 `If-Modified-Since` 與月度 `Date` 過濾 |
-| `GET /Contacts` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=UpdatedDateUTC>=DateTime(YYYY,MM,DD)&&UpdatedDateUTC<DateTime(YYYY,MM,DD)` | ✅ `?IDs=uuid1,uuid2,...`（約 40 個/請求） | 無 `Date` 欄位，改用 `UpdatedDateUTC` 進行月度過濾 |
+| `GET /Invoices` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)` | ✅ `?IDs=uuid1,uuid2,...`（約 40 個/請求） | 列表與 IDs 查詢都固定帶 `Statuses=AUTHORISED,PAID,SUBMITTED,VOIDED,DELETED`（不含 `DRAFT`）；支援 single get `GET /Invoices/{id}` |
+| `GET /CreditNotes` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)` | ❌ 不支援 | 無 `Statuses`；每次 `Run` 跑 3 支查詢：主查詢、`where=Status=="VOIDED"`、`where=Status=="DELETED"`（主查詢回 `DRAFT` 由 mapping 過濾）；支援 single get `GET /CreditNotes/{id}`。兩支 `where` 查詢在 cursor 模式同樣帶 `If-Modified-Since`，屬 **best-effort**（見下方註） |
+| `GET /Payments` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)` | ❌ 不支援 `IDs`，可用 `where=PaymentID=guid("...") OR ...` | OR 條件有長度限制；狀態變更主要靠 webhook `data.Status` 直接標記，single get 404 → `DELETED` |
+| `GET /Contacts` | `page=1..N`，每頁 100 | `If-Modified-Since`（cursor）；Month 用 `where=UpdatedDateUTC>=DateTime(YYYY,MM,DD)&&UpdatedDateUTC<DateTime(YYYY,MM,DD)` | ✅ `?IDs=uuid1,uuid2,...`（約 40 個/請求） | 列表與 IDs 查詢都帶 `includeArchived=true`，才能鏡射 `ARCHIVED`；無 `Date` 欄位，月度改用 `UpdatedDateUTC` |
 | `GET /Accounts` | 不分頁（單次回傳全部） | Cursor 模式：全量（不支援 `If-Modified-Since`）；Month 模式：`where=UpdatedDateUTC>=DateTime(YYYY,MM,DD)&&UpdatedDateUTC<DateTime(YYYY,MM,DD)` | ❌ 不支援 | 無 `Date` 欄位，月度過濾改用 `UpdatedDateUTC`；Xero API 不支援此端點的 `If-Modified-Since`，cursor 增量退化为全量 |
 
 **預設規則**：矩陣中標「未啟用」或尚未核對的能力，一律走全量 fetch + 冪等 upsert，**不得假設** `If-Modified-Since` 可用；核對結果須回寫本矩陣。
 
+**CreditNotes 補查限制**：兩支 `where`（`Status=="VOIDED"`／`Status=="DELETED"`）查詢在 cursor 模式同樣帶 `If-Modified-Since`；若作廢／刪除**未更新 `UpdatedDateUTC`**，增量就抓不到該變更。因此這條路徑屬 **best-effort fallback**，主路徑是 webhook 的 `data.Status` 直接標記。**首跑（cursor 為空）與月度回補不受此限**，一定涵蓋既有作廢／刪除單。
+
 **月度回補**：所有五個實體都支援月度過濾。`/Invoices`、`/CreditNotes`、`/Payments` 使用 `where=Date>=DateTime(YYYY,MM,DD)&&Date<DateTime(YYYY,MM,DD)`；`/Contacts`、`/Accounts` 使用 `where=UpdatedDateUTC>=DateTime(YYYY,MM,DD)&&UpdatedDateUTC<DateTime(YYYY,MM,DD)`（UTC 年月日、半開區間，不送 `from`／`to`）。
 
-**批量查詢**：`/Invoices` 與 `/Contacts` 支援 `IDs` 參數，SyncJobQueue 按 `(tenant, entity)` 分組後一次抓取多個 entry。`/CreditNotes`、`/Payments` 與 `/Accounts` 不支援批量 IDs，SyncJobQueue 以 `RunSingle` 逐筆抓取。URL 長度限制約 40 個 IDs，超過需分批。
+**批量查詢**：`/Invoices` 與 `/Contacts` 支援 `IDs` 參數，SyncJobQueue 按 `(tenant, entity)` 分組後一次抓取多個 entry，並分別帶上 `Statuses`／`includeArchived`。`/CreditNotes`、`/Payments` 與 `/Accounts` 不支援批量 IDs，SyncJobQueue 以 `RunSingle` 逐筆抓取。URL 長度限制約 40 個 IDs，程式保守取 30 個一批。Invoices 的批量回應若缺少請求中的某個 ID（`IDs` + `Statuses` 組合屬防禦性處理），會改以 single get 逐筆補抓；404 → 標記 `DELETED`，其他錯誤讓該批次失敗並進 `failed_sync_jobs`。Contacts 沒有 single get，缺 ID 只記 Warn。
 
 本服務自己的端點只允許 `GET`／`POST`，其他方法回 `405`；此限制不適用於呼叫 Xero API（詳見 §7.1）。
 
@@ -263,13 +358,20 @@ Schema 唯一來源是 `pkg/store/migrations/` 的編號 DDL（`NNN_name.up.sql`
                           ▼
                    按 (tenant, entity) 分組
                           │
+                          ├─ reason=webhook:status:* → MarkStatus（只改 status，不呼叫 Xero）
+                          │
                           ▼
-                   支援 IDs: GET /Invoices?IDs=inv-A,inv-B（1 次 API）
+                   支援 IDs: GET /Invoices?IDs=inv-A,inv-B（1 次 API，缺 ID 逐筆補抓）
                    不支援 IDs: GET /CreditNotes/{id}（逐筆）
                           │
                           ▼
-                   upsert 全部資料 → 刪除 sync_jobs（成功）或移至 failed_sync_jobs（失敗）
+                   寫入資料 → finishJob（同交易補 processed_at + 刪 sync_jobs）
+                              失敗則插入 failed_sync_jobs
 ```
+
+**狀態事件（不重抓）**：credit note 與 payment 的 webhook 帶 `data.Status`，`parseTargets` 會把 `CREDITNOTE` 的 `DELETED`／`VOIDED` 與 `PAYMENT` 的 `DELETED` 轉成 `webhook:status:<STATUS>` reason。Queue 看到此前綴直接 `store.MarkStatus`（只 UPDATE `status` / `synced_at`，找不到列 no-op），**不呼叫 Xero**。invoice 事件沒有 `data`，一律維持重抓。
+
+**processed_at**：`finishJob` 在同一交易內把對應 `webhook_events.processed_at` 補上（條件 `received_at <= job.created_at`）；狀態 job 與一般 job 共用，失敗 job 不標記。
 
 **SyncJobQueue 設計**
 
@@ -291,20 +393,22 @@ type SyncJobQueue struct {
 
 | 端點 | 策略 | 說明 |
 |------|------|------|
-| `/Invoices` | ✅ RunBatch 批量 | 支援 `IDs`，`GET /Invoices?IDs=uuid1,uuid2,...` |
-| `/Contacts` | ✅ RunBatch 批量 | 支援 `IDs`，`GET /Contacts?IDs=uuid1,uuid2,...` |
-| `/CreditNotes` | ✅ RunSingle 逐筆 | 不支援 `IDs`，`GET /CreditNotes/{id}` |
-| `/Payments` | ✅ RunSingle 逐筆 | 不支援 `IDs`，`GET /Payments/{id}` |
+| `/Invoices` | ✅ RunBatch 批量 | 支援 `IDs`，`GET /Invoices?IDs=uuid1,uuid2,...&Statuses=...`；缺 ID 逐筆 single get，404 → `DELETED` |
+| `/Contacts` | ✅ RunBatch 批量 | 支援 `IDs`，`GET /Contacts?IDs=uuid1,uuid2,...&includeArchived=true`；缺 ID 只 Warn |
+| `/CreditNotes` | ✅ RunSingle 逐筆 | 不支援 `IDs`，`GET /CreditNotes/{id}`；404 → `DELETED` |
+| `/Payments` | ✅ RunSingle 逐筆 | 不支援 `IDs`，`GET /Payments/{id}`；404 → `DELETED` |
 | `/Accounts` | ✅ RunSingle 逐筆 | 不支援 `IDs`，`GET /Accounts/{id}` |
 
 **失敗處理**
 
-失敗的 job 會從 `sync_jobs` 刪除，並插入獨立的 `failed_sync_jobs` 表：
+失敗的 job 會從 `sync_jobs` 刪除，並插入獨立的 `failed_sync_jobs` 表（`last_error`、`failed_at`）：
 
 - `RunBatch` 失敗：整組 job 刪除，插入 `failed_sync_jobs`，記錄錯誤訊息
 - `RunSingle` 失敗：單筆 job 刪除，插入 `failed_sync_jobs`，記錄錯誤訊息
-- `sync_jobs` 永遠只包含 pending 的 job，新的 webhook 事件可以正常 INSERT
+- `sync_jobs` 永遠只包含 `status = 'pending'` 的 job，新的 webhook 事件可以正常 INSERT
+- `running`／`done`／`failed`／`processing` 均為保留列舉，**目前不會寫入**；狀態 API 只會看到 pending
 - 失敗的 job 不自動重試，可由 cron 增量補抓或從 `failed_sync_jobs` 手動重試
+- **已知競態（任務 12a，未修）**：job 處理中若同資源再收到事件，upsert 會復活同一列但 `created_at` 不更新；`finishJob` 以 `id` 刪除時可能連新事件一起刪掉，造成遺失一次更新、`processed_at` 暫停 pending。需 `enqueued_at` + compare-and-delete 根治。
 
 **配置參數**
 
@@ -331,7 +435,7 @@ type SyncJobQueue struct {
 | `GET` | `/oauth/zoho/callback` | Zoho OAuth 回調 | 接收 Zoho 授權碼，驗證 email，設定 session cookie，302 重導到 `/setup`；僅當 `ZOHO_AUTH_ENABLED=true` 時存在 |
 | `GET` | `/logout` | 登出 | 清除 session cookie，302 重導到 `/`；僅當 `ZOHO_AUTH_ENABLED=true` 時存在 |
 | `GET` | `/api/status/sync` | 同步狀態 | 查詢各 tenant × entity 的 `sync_state`；可選 `tenant`／`entity` 查詢參數過濾；受 Zoho Auth 保護（若啟用） |
-| `GET` | `/api/status/jobs` | 同步佇列統計 | 回傳 `sync_jobs` 的 pending／processing／failed／total 計數；受 Zoho Auth 保護（若啟用） |
+| `GET` | `/api/status/jobs` | 同步佇列統計 | 回傳 `sync_jobs` 各狀態計數；實務上只有 `pending` 會非零，`processing`／`failed` 恆為 0（失敗 job 在 `failed_sync_jobs`，不由本端點統計），`total = pending + processing + failed`；受 Zoho Auth 保護（若啟用） |
 | `GET` | `/api/status/tenants` | Tenant 狀態 | 合併 tenant 資訊（`auth_status`、`token_expiry`）與 rate limit 快照（`day_limit_remaining` 等）；受 Zoho Auth 保護（若啟用） |
 | `GET` | `/api/status/webhooks` | Webhook 事件統計 | 回傳 `webhook_events` 的 pending／processed／total 計數（`processed_at` 為 `NULL` 即 pending）；受 Zoho Auth 保護（若啟用） |
 

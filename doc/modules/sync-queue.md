@@ -35,6 +35,7 @@ buffer 與 `sync_jobs` 的去重邏輯重疊，且 buffer flush 失敗時沒有�
 │    │    1. GetPendingSyncJobs(batchSize)                     │      │
 │    │    2. 有數據 → groupJobs() 按 (tenant, entity) 分組     │      │
 │    │    3. 對每一組：                                         │      │
+│    │       ├─ reason=webhook:status:* → MarkStatus（不呼叫 Xero）│   │
 │    │       ├─ SupportsBatchIDs → RunBatch(ids)              │      │
     │    │       │    → 成功刪除 / 失敗移至 failed_sync_jobs        │      │
     │    │       └─ 不支援 → 逐筆 RunSingle(id)                   │      │
@@ -50,14 +51,32 @@ buffer 與 `sync_jobs` 的去重邏輯重疊，且 buffer flush 失敗時沒有�
 
 | 端點 | 支援 `IDs` | 處理方式 | 說明 |
 |------|-----------|---------|------|
-| `/Invoices` | ✅ | `RunBatch` 批量 | `GET /Invoices?IDs=uuid1,uuid2,...` |
-| `/Contacts` | ✅ | `RunBatch` 批量 | `GET /Contacts?IDs=uuid1,uuid2,...` |
-| `/CreditNotes` | ❌ | `RunSingle` 逐筆 | `GET /CreditNotes/{id}` |
-| `/Payments` | ❌ | `RunSingle` 逐筆 | `GET /Payments/{id}` |
+| `/Invoices` | ✅ | `RunBatch` 批量 | `GET /Invoices?IDs=...&Statuses=AUTHORISED,PAID,SUBMITTED,VOIDED,DELETED`；回應缺少請求 ID 時逐筆 `RunSingle` 補抓，404 → `DELETED` |
+| `/Contacts` | ✅ | `RunBatch` 批量 | `GET /Contacts?IDs=...&includeArchived=true`；沒有 single get，缺 ID 只記 Warn |
+| `/CreditNotes` | ❌ | `RunSingle` 逐筆 | `GET /CreditNotes/{id}`；404 → `DELETED` |
+| `/Payments` | ❌ | `RunSingle` 逐筆 | `GET /Payments/{id}`；404 → `DELETED` |
 | `/Accounts` | ❌ | `RunSingle` 逐筆 | `GET /Accounts/{id}` |
 
 > 與舊 buffer 的差異：舊架構中不支援批量 IDs 的實體（CreditNotes、Payments、Accounts）
 > 不做逐個抓取，只交 cron 增量。新架構所有實體都會被 SyncJobQueue 處理。
+
+### 4.1 狀態事件（不呼叫 Xero）
+
+credit note 與 payment 的 webhook payload 帶 `data.Status`。`parseTargets` 先以 `strings.ToUpper(eventType)` 正規化，再依實體轉出 reason：
+
+| 實體 | 條件 | reason |
+|------|------|--------|
+| `CREDITNOTE` | `data.Status` ∈ {`DELETED`, `VOIDED`} | `webhook:status:<STATUS>` |
+| `PAYMENT` | `data.Status == DELETED` | `webhook:status:DELETED` |
+| 其他（含 invoice） | — | `webhook:<EVENTTYPE>`（走重抓） |
+
+Queue 看到 `webhook:status:` 前綴就呼叫 `store.MarkStatus`（只 UPDATE `status` / `synced_at`），**不呼叫 Xero**；找不到列（例如建立後立刻刪除、mirror 從未收過）時 no-op 不報錯。`statusFromReason` 另有 entity 白名單，不合法組合會落回一般重抓。
+
+### 4.2 `webhook_events.processed_at`
+
+`finishJob` 在同一個交易內補寫 `processed_at`（條件 `tenant_id`／`entity`／`xero_id` 相符、`processed_at IS NULL`、`received_at <= job.created_at`），狀態 job 與一般同步 job 共用。失敗 job 不標記，事件維持 pending。
+
+**已知競態（任務 12a，未修）**：`sync_jobs` upsert 會復活處理中的同一列但保留原 `created_at`；`finishJob`／`markJobFailed` 以 `id` 刪除，可能把處理期間新到的事件一起刪掉，造成遺失一次更新、`processed_at` 暫停 pending。根治需 `enqueued_at` + compare-and-delete。
 
 ## 5. 資料結構
 
