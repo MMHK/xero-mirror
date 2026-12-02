@@ -37,6 +37,12 @@ func TestLoad(t *testing.T) {
 		{"DSN 開 clientFoundRows", func(t *testing.T) {
 			t.Setenv("MYSQL_DSN", "user:pass@tcp(127.0.0.1:3306)/xero_mirror?parseTime=true&clientFoundRows=true")
 		}, "不可開啟 clientFoundRows"},
+		{"DSN 缺 parseTime", func(t *testing.T) {
+			t.Setenv("MYSQL_DSN", "user:pass@tcp(127.0.0.1:3306)/xero_mirror?loc=UTC")
+		}, "parseTime=true"},
+		{"DSN loc 非 UTC", func(t *testing.T) {
+			t.Setenv("MYSQL_DSN", "user:pass@tcp(127.0.0.1:3306)/xero_mirror?parseTime=true&loc=Local")
+		}, "loc 必須是 UTC"},
 		{"LOG_LEVEL 非法", func(t *testing.T) { t.Setenv("LOG_LEVEL", "loud") }, "LOG_LEVEL 必須是 debug|info|warn|error"},
 	}
 	for _, tc := range cases {

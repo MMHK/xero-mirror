@@ -250,12 +250,39 @@ func validateRedirectURI(raw string) error {
 	return nil
 }
 
-// validateMySQLDSN 拒絕 clientFoundRows=true：webhook 去重依賴 affected-rows 語意。
+// validateMySQLDSN 檢查三項必要參數：clientFoundRows 必須關閉（webhook 去重依賴
+// affected-rows 語意）、parseTime 必須為 true（時間欄位掃成 time.Time）、loc 必須為 UTC
+// （sync_jobs 的 compare-and-delete 以 UTC 時間往返，時區錯位會讓 job 永遠 pending）。
+// 三者皆大小寫不敏感；DSN 無 query string 時視為參數全缺，回報 parseTime 錯誤。
 func validateMySQLDSN(dsn string) error {
 	if strings.Contains(strings.ToLower(dsn), "clientfoundrows=true") {
 		return fmt.Errorf("MYSQL_DSN 不可開啟 clientFoundRows（webhook 去重依賴 affected-rows 語意）")
 	}
+	params := parseDSNParams(dsn)
+	if !strings.EqualFold(params["parsetime"], "true") {
+		return fmt.Errorf("MYSQL_DSN 必須設定 parseTime=true（時間欄位以 time.Time 讀取）")
+	}
+	if !strings.EqualFold(params["loc"], "UTC") {
+		return fmt.Errorf("MYSQL_DSN 的 loc 必須是 UTC（避免時間跨時區錯位）")
+	}
 	return nil
+}
+
+// parseDSNParams 解析 MYSQL_DSN 的 query 參數，key 轉小寫；DSN 不是 URL，故手動 split。
+func parseDSNParams(dsn string) map[string]string {
+	params := make(map[string]string)
+	_, query, ok := strings.Cut(dsn, "?")
+	if !ok {
+		return params
+	}
+	for _, pair := range strings.Split(query, "&") {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		params[strings.ToLower(strings.TrimSpace(key))] = strings.TrimSpace(value)
+	}
+	return params
 }
 
 // parseDailyCallLimit 未設定時回預設值；有值則必須是正整數。

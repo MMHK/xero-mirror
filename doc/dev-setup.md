@@ -51,6 +51,8 @@ HTTP_ADDR=:8080
 LOG_LEVEL=  # 選用：debug|info|warn|error，留空預設 info；要排查分塊寫入時再改成 debug
 ```
 
+> `MYSQL_DSN` 必須含 `parseTime=true` 與 `loc=UTC`，且不可開 `clientFoundRows`；啟動時驗證，缺一即啟動失敗。
+
 **產生 TOKEN_ENC_KEY**：
 
 ```bash
