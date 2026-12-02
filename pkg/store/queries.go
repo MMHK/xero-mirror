@@ -80,9 +80,10 @@ ON DUPLICATE KEY UPDATE
     last_error = NULL`
 
 // markSyncFailedSQL 標記同步失敗：列不存在時 INSERT（首次同步就失敗），列存在時更新 status、last_error 與 last_run_at。
+// last_run_at 以 UTC_TIMESTAMP(6) 產生，與應用端寫入的 UTC 時間同一時鐘域。
 const markSyncFailedSQL = `
 INSERT INTO sync_state (tenant_id, entity, status, last_error, last_run_at)
-VALUES (?, ?, 'failed', ?, NOW(6))
+VALUES (?, ?, 'failed', ?, UTC_TIMESTAMP(6))
 ON DUPLICATE KEY UPDATE
     status = 'failed',
     last_error = VALUES(last_error),
@@ -102,22 +103,26 @@ SET processed_at = ?
 WHERE tenant_id = ? AND entity = ? AND xero_id = ?
   AND processed_at IS NULL AND received_at <= ?`
 
+// enqueueSyncJobSQL 以 DB 的 UTC_TIMESTAMP(6) 產生 enqueued_at，避免應用端時鐘與 DB 不一致，
+// 且不受 session time_zone 影響（呼叫端以 UTC 寫入 received_at，兩者必須同一時鐘域）；
+// 重複鍵復活時一併刷新 enqueued_at，作為「處理期間是否有新事件」的比對依據。
 const enqueueSyncJobSQL = `
 INSERT INTO sync_jobs (
-	tenant_id, entity, xero_id, reason, status, created_at, finished_at
-) VALUES (?, ?, ?, ?, 'pending', ?, NULL)
+	tenant_id, entity, xero_id, reason, status, created_at, enqueued_at, finished_at
+) VALUES (?, ?, ?, ?, 'pending', ?, UTC_TIMESTAMP(6), NULL)
 ON DUPLICATE KEY UPDATE
 	reason = VALUES(reason),
 	status = 'pending',
+	enqueued_at = UTC_TIMESTAMP(6),
 	finished_at = NULL`
 
 const selectPendingSyncJobsSQL = `
-SELECT id, tenant_id, entity, xero_id, reason, status, last_error, created_at, finished_at
+SELECT id, tenant_id, entity, xero_id, reason, status, last_error, created_at, enqueued_at, finished_at
 FROM sync_jobs WHERE status = 'pending'
 ORDER BY created_at, id LIMIT ?`
 
 const selectPendingSyncJobsByTenantSQL = `
-SELECT id, tenant_id, entity, xero_id, reason, status, last_error, created_at, finished_at
+SELECT id, tenant_id, entity, xero_id, reason, status, last_error, created_at, enqueued_at, finished_at
 FROM sync_jobs WHERE status = 'pending' AND tenant_id = ?
 ORDER BY created_at, id LIMIT ?`
 
@@ -127,10 +132,7 @@ SELECT COUNT(*) FROM webhook_events WHERE tenant_id = ?`
 const countInvoicesByTenantSQL = `
 SELECT COUNT(*) FROM xero_invoices WHERE tenant_id = ?`
 
-const deleteSyncJobSQL = `DELETE FROM sync_jobs WHERE id = ?`
-
-const markSyncJobFailedSQL = `
-DELETE FROM sync_jobs WHERE id = ?`
+const deleteSyncJobSQL = `DELETE FROM sync_jobs WHERE id = ? AND enqueued_at = ?`
 
 const insertFailedSyncJobSQL = `
 INSERT INTO failed_sync_jobs (
@@ -519,7 +521,7 @@ func (s *Store) GetPendingSyncJobs(ctx context.Context, limit int) ([]SyncJob, e
 	for rows.Next() {
 		var j SyncJob
 		if err := rows.Scan(&j.ID, &j.TenantID, &j.Entity, &j.XeroID,
-			&j.Reason, &j.Status, &j.LastError, &j.CreatedAt, &j.FinishedAt); err != nil {
+			&j.Reason, &j.Status, &j.LastError, &j.CreatedAt, &j.EnqueuedAt, &j.FinishedAt); err != nil {
 			return nil, fmt.Errorf("讀取 sync_job: %w", err)
 		}
 		jobs = append(jobs, j)
@@ -546,7 +548,7 @@ func (s *Store) GetPendingSyncJobsByTenant(ctx context.Context, tenantID string,
 	for rows.Next() {
 		var j SyncJob
 		if err := rows.Scan(&j.ID, &j.TenantID, &j.Entity, &j.XeroID,
-			&j.Reason, &j.Status, &j.LastError, &j.CreatedAt, &j.FinishedAt); err != nil {
+			&j.Reason, &j.Status, &j.LastError, &j.CreatedAt, &j.EnqueuedAt, &j.FinishedAt); err != nil {
 			return nil, fmt.Errorf("讀取 sync_job: %w", err)
 		}
 		jobs = append(jobs, j)
@@ -575,12 +577,18 @@ func (s *Store) CountInvoicesByTenant(ctx context.Context, tenantID string) (int
 	return n, nil
 }
 
-// DeleteSyncJob 刪除指定 job；成功處理後呼叫，避免 UNIQUE KEY 擋住新的 INSERT。
-func (s *Store) DeleteSyncJob(ctx context.Context, tx *sql.Tx, id int64) error {
-	if _, err := tx.ExecContext(ctx, deleteSyncJobSQL, id); err != nil {
-		return fmt.Errorf("刪除 sync_job %d: %w", id, err)
+// DeleteSyncJob 以 compare-and-delete 刪除指定 job：只有 enqueued_at 仍等於快照值才刪。
+// 回傳 false 代表處理期間被新事件復活（enqueued_at 已變），應保留 pending 待下一輪重做。
+func (s *Store) DeleteSyncJob(ctx context.Context, tx *sql.Tx, id int64, enqueuedAt time.Time) (bool, error) {
+	res, err := tx.ExecContext(ctx, deleteSyncJobSQL, id, enqueuedAt)
+	if err != nil {
+		return false, fmt.Errorf("刪除 sync_job %d: %w", id, err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("讀取 sync_job %d 的影響列數: %w", id, err)
+	}
+	return n > 0, nil
 }
 
 // InsertFailedSyncJob 插入失敗的 job 到 failed_sync_jobs 表，供除錯與重試。

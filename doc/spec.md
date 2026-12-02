@@ -146,7 +146,7 @@ Schema 唯一來源是 `pkg/store/migrations/` 的編號 DDL（`NNN_name.up.sql`
 | `xero_tenants` | `tenant_id` | — | `tenant_name`、`access_token_enc`、`refresh_token_enc`、`token_expiry`、`scopes`、`auth_status`、`day_limit_remaining`、`minute_limit_remaining`、`app_minute_limit_remaining`、`rate_limit_snapshot_at`、`updated_at` |
 | `sync_state` | `(tenant_id, entity)` | — | `cursor_time`、`last_run_at`、`status`、`last_error` |
 | `webhook_events` | `event_id` | — | `tenant_id`、`entity`、`xero_id`、`event_date`、`received_at`、`processed_at` |
-| `sync_jobs` | `id`（自增） | — | `tenant_id`、`entity`、`xero_id`、`reason`、`status`（恆為 `pending`）、`last_error`（保留，目前未寫入）、`created_at`、`finished_at`（保留，目前未寫入）；成功即刪列、失敗移至 `failed_sync_jobs` |
+| `sync_jobs` | `id`（自增） | — | `tenant_id`、`entity`、`xero_id`、`reason`、`status`（恆為 `pending`）、`last_error`（保留，目前未寫入）、`created_at`、`enqueued_at`（DB 產生，upsert 復活時刷新）、`finished_at`（保留，目前未寫入）；成功即刪列、失敗移至 `failed_sync_jobs` |
 | `failed_sync_jobs` | `id`（自增） | — | `tenant_id`、`entity`、`xero_id`、`reason`、`last_error`、`failed_at`；不設唯一鍵，允許同資源多次失敗 |
 | `xero_invoices` | `(tenant_id, invoice_id)` | `GET /Invoices` | `type`、`number`、`reference`、`contact_id`、`status`、`date`、`due_date`、`total`、`amount_due`、`amount_paid`、`amount_credited`、`currency`、`line_items`(JSON)；查詢索引 `idx_invoices_type_number`／`idx_invoices_contact_status`／`idx_invoices_date` |
 | `xero_credit_notes` | `(tenant_id, credit_note_id)` | `GET /CreditNotes` | `type`、`number`、`reference`、`contact_id`、`status`、`date`、`due_date`、`total`、`amount_due`、`remaining_credit`、`currency`、`line_items`(JSON)；**沒有** `amount_paid`／`amount_credited`（這兩欄只屬 invoices）；查詢索引 `idx_credit_notes_type_number`／`idx_credit_notes_contact_status`／`idx_credit_notes_date` |
@@ -162,11 +162,12 @@ Schema 唯一來源是 `pkg/store/migrations/` 的編號 DDL（`NNN_name.up.sql`
 - 軟刪除只鏡射 Xero 原生狀態（`DELETED` / `VOIDED` / `ARCHIVED`），**不得**因 API 沒回傳就 `DELETE` 本地列；`DRAFT` 永不寫入 mirror。
 - `xero_contacts.status` 來源是 Xero 的 `ContactStatus`（DTO tag 為 `json:"ContactStatus"`），不是 `Status`。
 - `sync_state.status` 列舉值固定為 `idle` / `running` / `failed` / `auth_required`；`auth_required` 目前為**保留值**（未實作寫入），授權失效由 `xero_tenants.auth_status` 表達、`ListTenants` 只列 `active` 來跳過，**不得**把 refresh 回傳的 `invalid_grant` 直接寫進 entity 級狀態。
-- `sync_state` 狀態機：`idle → running → idle/failed`。`Run` 與 `RunBatch` 開始前呼叫 `MarkSyncRunning`（status='running'、清除 last_error），成功時由 `ApplyBatch` 寫回 `status='idle'` 並更新 `last_run_at`，失敗時由 `defer MarkSyncFailed` 標記 `status='failed'`、記錄 `last_error` 並更新 `last_run_at`。`MarkSyncRunning` 與 `MarkSyncFailed` 不用交易（失敗時資料交易已回滾），且保留 `cursor_time` 不變。
+- `sync_state` 狀態機：`idle → running → idle/failed`。`Run` 與 `RunBatch` 開始前呼叫 `MarkSyncRunning`（status='running'、清除 last_error），成功時由 `ApplyBatch` 寫回 `status='idle'` 並更新 `last_run_at`，失敗時由 `defer MarkSyncFailed` 標記 `status='failed'`、記錄 `last_error` 並更新 `last_run_at`（失敗路徑以 `UTC_TIMESTAMP(6)` 寫入，與應用端 UTC 同一時鐘域）。`MarkSyncRunning` 與 `MarkSyncFailed` 不用交易（失敗時資料交易已回滾），且保留 `cursor_time` 不變。
 - `xero_tenants.auth_status` 為 `active` / `auth_required`：refresh 失敗（`invalid_grant`）時只在此標記需重新授權。
 - **權責集中**（§4／§6 共用）：refresh 層**只**寫 `xero_tenants.auth_status`；`sync_state.status` 由同步編排讀 `auth_status` 後投影，任何層都不得直接把 `invalid_grant` 寫進 `sync_state`。
 - `sync_jobs` 去重：唯一鍵 `(tenant_id, entity, xero_id)`（**不含**可變的 `status`），`status` 為可變欄位，入列時用 `ON DUPLICATE KEY UPDATE` 只刷新待辦狀態；webhook 重送不得產生重複 job。
 - `sync_jobs.status` 實際**只寫 `pending`**：處理成功直接刪列，失敗刪列後插入 `failed_sync_jobs`（含 `last_error`、`failed_at`）。`running`／`done`／`failed`／`processing` 只是保留列舉，目前不會寫入，查詢時不可依賴（`sync_jobs` 永遠只剩待辦）。
+- `sync_jobs.enqueued_at` 由 DB 以 `UTC_TIMESTAMP(6)` 產生（migration `0020` 的 `DEFAULT (UTC_TIMESTAMP(6))`，insert 與 upsert 復活皆用 `UTC_TIMESTAMP(6)`），應用端不自行寫入；不受 session `time_zone` 影響，避免與應用端寫入的 UTC `received_at` 跨時鐘域比較。`DELETE` 以 `(id, enqueued_at)` 做 compare-and-delete，只有快照值仍相符才刪除，用以避免處理期間被復活的事件遭一併刪除。
 
 ### 4.1 Migration 自動套用
 
@@ -264,7 +265,7 @@ WHERE entity IN ('INVOICES', 'CREDIT_NOTES', 'PAYMENTS', 'CONTACTS');
 
 **已知限制**
 
-- **webhook job revive 競態（任務 12a）**：`sync_jobs` 的 upsert 會復活處理中的同一列，但 `created_at` 不更新；`finishJob` 以 `id` 無條件刪除，可能把處理期間新到的事件一起刪掉，導致遺失一次更新、`webhook_events.processed_at` 也可能暫停 pending。根治需 `enqueued_at` + compare-and-delete。cron 增量可補上大部分情況，但不保證即時。
+- ~~webhook job revive 競態（任務 12a）~~ **已修正（2026-12-02）**：`sync_jobs.enqueued_at` 由 DB `UTC_TIMESTAMP(6)` 產生、upsert 復活同一列時刷新；`DeleteSyncJob` 改以 `(id, enqueued_at)` compare-and-delete，處理期間被復活或已被其他 worker 刪除時不刪列、保留 pending，下一輪重做（同步冪等），以 compare-and-delete 避免處理期間復活的事件被一併刪除；`webhook_events.processed_at` 的上界也改用 `enqueued_at`。詳見 `doc/plans/2026-12-02-sync-job-revive-race.md`。
 - `line_items` 若某次回應未帶，DB 保留上一次的值（不覆寫），因此少數列可能落後於 Xero 最新內容，直到再次抓到帶 line items 的回應。
 
 ## 5. Xero API 約定（強制）
@@ -371,7 +372,7 @@ WHERE entity IN ('INVOICES', 'CREDIT_NOTES', 'PAYMENTS', 'CONTACTS');
 
 **狀態事件（不重抓）**：credit note 與 payment 的 webhook 帶 `data.Status`，`parseTargets` 會把 `CREDITNOTE` 的 `DELETED`／`VOIDED` 與 `PAYMENT` 的 `DELETED` 轉成 `webhook:status:<STATUS>` reason。Queue 看到此前綴直接 `store.MarkStatus`（只 UPDATE `status` / `synced_at`，找不到列 no-op），**不呼叫 Xero**。invoice 事件沒有 `data`，一律維持重抓。
 
-**processed_at**：`finishJob` 在同一交易內把對應 `webhook_events.processed_at` 補上（條件 `received_at <= job.created_at`）；狀態 job 與一般 job 共用，失敗 job 不標記。
+**processed_at**：`finishJob` 在同一交易內把對應 `webhook_events.processed_at` 補上（條件 `received_at <= job.enqueued_at`）；狀態 job 與一般 job 共用，失敗 job 不標記。
 
 **SyncJobQueue 設計**
 
@@ -408,7 +409,7 @@ type SyncJobQueue struct {
 - `sync_jobs` 永遠只包含 `status = 'pending'` 的 job，新的 webhook 事件可以正常 INSERT
 - `running`／`done`／`failed`／`processing` 均為保留列舉，**目前不會寫入**；狀態 API 只會看到 pending
 - 失敗的 job 不自動重試，可由 cron 增量補抓或從 `failed_sync_jobs` 手動重試
-- **已知競態（任務 12a，未修）**：job 處理中若同資源再收到事件，upsert 會復活同一列但 `created_at` 不更新；`finishJob` 以 `id` 刪除時可能連新事件一起刪掉，造成遺失一次更新、`processed_at` 暫停 pending。需 `enqueued_at` + compare-and-delete 根治。
+- **revive 競態（任務 12a，已修正 2026-12-02）**：`sync_jobs.enqueued_at` 由 DB `UTC_TIMESTAMP(6)` 產生，upsert 復活時刷新；`finishJob`／`markJobFailed` 以 `(id, enqueued_at)` compare-and-delete，若處理期間同資源再收到事件（`enqueued_at` 已變）或已被其他 worker 刪除，則保留 pending、不寫 `failed_sync_jobs`，下一輪重做（同步冪等）；`processed_at` 的上界改用 `enqueued_at`，避免把處理期間新到的事件誤標為已處理。
 
 **配置參數**
 
@@ -462,7 +463,7 @@ type SyncJobQueue struct {
 | `XERO_REDIRECT_URI` | 必須 `http://localhost:{port}/callback`，port 3000–9000 |
 | `XERO_WEBHOOK_KEY` | webhook signing key（HMAC-SHA256 驗簽） |
 | `XERO_TOKEN_ENC_KEY` | 32 bytes base64（AES-256-GCM 金鑰） |
-| `MYSQL_DSN` | 例：`user:pass@tcp(host:port)/dbname?parseTime=true&loc=UTC` |
+| `MYSQL_DSN` | 例：`user:pass@tcp(host:port)/dbname?parseTime=true&loc=UTC`；必須含 `parseTime=true`、`loc=UTC`，且不可開 `clientFoundRows`；啟動時驗證，缺一即 exit |
 | `SYNC_CRON` | cron 表示式，例：`0 */2 * * *` |
 | `HTTP_ADDR` | `serve` 監聽位址，例：`:8080` |
 | `XERO_DAILY_CALL_LIMIT` | 選用；每 tenant 每日呼叫上限，未設定時採 `pkg/config` 內建預設（**禁**硬編碼在限流器） |

@@ -175,13 +175,23 @@ func statusFromReason(entity, reason string) (string, bool) {
 	return "", false
 }
 
-// finishJob 在同一交易內補 processed_at 並刪除 job。
-// 以 job 的 createdAt 為上界，避免把處理期間新到的 webhook 事件一起標記。
+// finishJob 在同一交易內補 processed_at 並以 compare-and-delete 刪除 job。
+// 以 job 的 enqueuedAt 為上界，避免把處理期間新到的 webhook 事件一起標記；
+// 刪除失敗時不視為錯誤：快照已過期，可能是處理期間被新事件復活，或已被其他 worker 刪除（多實例），
+// 一律保留現狀讓下一輪 poll 重新判定。
 func (q *SyncJobQueue) finishJob(ctx context.Context, tx *sql.Tx, j store.SyncJob) error {
-	if err := q.store.MarkWebhookEventsProcessed(ctx, tx, j.TenantID, j.Entity, j.XeroID, time.Now().UTC(), j.CreatedAt); err != nil {
+	if err := q.store.MarkWebhookEventsProcessed(ctx, tx, j.TenantID, j.Entity, j.XeroID, time.Now().UTC(), j.EnqueuedAt); err != nil {
 		return err
 	}
-	return q.store.DeleteSyncJob(ctx, tx, j.ID)
+	deleted, err := q.store.DeleteSyncJob(ctx, tx, j.ID, j.EnqueuedAt)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		slog.Info("sync_job snapshot stale; left pending",
+			"job_id", j.ID, "tenant", j.TenantID, "entity", j.Entity, "id", j.XeroID)
+	}
+	return nil
 }
 
 // applyStatus 在同一個交易內更新實體狀態、補 processed_at 並刪除 job；不呼叫 Xero。
@@ -255,14 +265,20 @@ func (q *SyncJobQueue) markJobsFailed(jobs []store.SyncJob, errMsg string) {
 	}
 }
 
-// markJobFailed 把單一 job 從 sync_jobs 刪除，並插入 failed_sync_jobs 供除錯。
+// markJobFailed 以 compare-and-delete 刪除單一 job，並插入 failed_sync_jobs 供除錯。
+// 若快照已過期（enqueued_at 已變），保留 pending、不寫 failed_sync_jobs：
+// 可能是處理期間被新事件復活，或已被其他 worker 刪除（多實例），兩者都不是失敗，下一輪會自然重做。
 func (q *SyncJobQueue) markJobFailed(j store.SyncJob, errMsg string) {
 	err := q.store.WithTx(q.baseCtx, func(tx *sql.Tx) error {
-		// 先刪除 sync_jobs
-		if err := q.store.DeleteSyncJob(q.baseCtx, tx, j.ID); err != nil {
+		deleted, err := q.store.DeleteSyncJob(q.baseCtx, tx, j.ID, j.EnqueuedAt)
+		if err != nil {
 			return err
 		}
-		// 再插入 failed_sync_jobs
+		if !deleted {
+			slog.Warn("sync_job snapshot stale; left pending",
+				"job_id", j.ID, "tenant", j.TenantID, "entity", j.Entity, "id", j.XeroID, "err", errMsg)
+			return nil
+		}
 		return q.store.InsertFailedSyncJob(q.baseCtx, tx, store.FailedSyncJob{
 			TenantID:  j.TenantID,
 			Entity:    j.Entity,
@@ -273,6 +289,6 @@ func (q *SyncJobQueue) markJobFailed(j store.SyncJob, errMsg string) {
 		})
 	})
 	if err != nil {
-		slog.Warn("move to failed_sync_jobs failed", "id", j.ID, "err", err)
+		slog.Warn("move to failed_sync_jobs failed", "job_id", j.ID, "err", err)
 	}
 }

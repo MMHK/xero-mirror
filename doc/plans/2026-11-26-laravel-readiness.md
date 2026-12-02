@@ -75,8 +75,8 @@ Laravel 專案（`motors-laravel-9.x`）提出把 Xero 唯讀查詢改讀 `xero_
 | 10 | Queue 依 `webhook:status:` reason 直接 `MarkStatus`，不呼叫 Xero | ✅ 完成 | general | 已 review；與 11 合併實作 |
 | 11 | `store.MarkStatus`：credit_notes、payments 各一支 UPDATE（只改 `status` / `synced_at`） | ✅ 完成 | general | 已 review；no-op 安全 |
 | 11a | `RunSingle` 404 → `MarkDeleted` 並回 `nil`（credit_notes、payments 安全網） | ✅ 完成 | general | 已 review；失敗回錯誤進 `failed_sync_jobs` |
-| 12 | `webhook_events.processed_at` 補寫（job done 時依 `received_at <= job.created_at` 標記） | ✅ 完成 | general | 已 review；共用 `finishJob` 涵蓋狀態 job |
-| 12a | 修正 job revive／delete-by-id 競態：`sync_jobs` 加 `enqueued_at`、upsert 更新、finish／fail 改 compare-and-delete | ⬜ 待處理 | — | 既有競態：處理中同資源新事件被 upsert 復活後，`DeleteSyncJob(id)` 會把它一起刪掉（遺失一次更新）；建議獨立處理 |
+| 12 | `webhook_events.processed_at` 補寫（job done 時依 `received_at <= job.created_at` 標記） | ✅ 完成 | general | 已 review；共用 `finishJob` 涵蓋狀態 job；12a 已將上界改為 `enqueued_at` |
+| 12a | 修正 job revive／delete-by-id 競態：`sync_jobs` 加 `enqueued_at`、upsert 更新、finish／fail 改 compare-and-delete | ✅ 完成 | general | 已修正（compare-and-delete），見 `doc/plans/2026-12-02-sync-job-revive-race.md` |
 | 13 | 測試 5 案例 | ✅ 完成 | general | 已 review；9 支測試全 PASS 非 SKIP |
 | 14 | 文件：`doc/spec.md` 唯讀契約章節 + `doc/modules/sync.md` drift 修正 | ✅ 完成 | general | 已 review；含 `sync-queue.md` drift、空批次收尾說明 |
 | 15 | 部署後一次性調校：刪 DRAFT 列 + 完整重同步一次（手動，不入 migration） | ⬜ 待處理 | — | 見 §3.5；舊列的新欄位需完整重抓才會補齊 |
@@ -296,11 +296,11 @@ WHERE tenant_id = ? AND entity = ? AND xero_id = ?
   AND processed_at IS NULL AND received_at <= ?
 ```
 
-- 在 `markJobDone` 的同一交易內呼叫，`upTo = job.CreatedAt`。
+- 在 `markJobDone` 的同一交易內呼叫，`upTo = job.EnqueuedAt`。
 - `applyStatus` 也走同一個 `finishJob`，狀態 job 的事件同樣會補 `processed_at`。
 - 失敗 job 不標記。
 
-**已知限制（任務 12a）**：`sync_jobs` 的 upsert 會「復活」處理中的同一列，但 `created_at` 不更新；`finishJob` 以 `id` 無條件刪除，可能把處理期間新到的事件一起刪掉（遺失一次更新）。`processed_at` 也可能因此永久停在 pending，直到同資源下一次事件。根治需要 `enqueued_at` + compare-and-delete，列為獨立任務 12a。
+**已知限制（任務 12a，已於 2026-12-02 修正）**：`sync_jobs` 的 upsert 會「復活」處理中的同一列並刷新 `enqueued_at`；`finishJob`／`markJobFailed` 改以 `(id, enqueued_at)` compare-and-delete，若處理期間有新事件（欄位已變）或已被其他 worker 刪除，就不刪列、保留 pending 待下一輪重做，避免把處理期間復活的更新一併刪除；`processed_at` 的上界改用 `enqueued_at`。見 `doc/plans/2026-12-02-sync-job-revive-race.md`。
 
 ### 5. 欄位對照
 
@@ -442,6 +442,7 @@ TEST_MYSQL_DSN="root:root@tcp(127.0.0.1:13315)/xero_mirror_test?parseTime=true&l
 | 2026-12-01 | code-reviewer（任務 9c） | 通過；發現單筆 fallback 會把 DRAFT invoice 寫進 mirror、`RunBatch` total==0 未收 idle | mapping 濾 DRAFT、`n` 用原始筆數、補 idle 收尾、fallback 錯誤讓批次失敗 |
 | 2026-12-01 | code-reviewer（任務 13） | 測試通過；要求補 `statusFromReason`／`MarkStatus`、壓回 30 行、參數 ≤6、cleanup、鑑別力 | 已補齊並複核；測試全 PASS 非 SKIP |
 | 2026-12-01 | code-reviewer（任務 14） | 文件初版有 4 項中級不一致（spec §3 水位、DRAFT 收尾、sync_jobs.status、credit note IMS 限制）；另發現 `lastSyncAt` 用 `status='ok'` 永遠空、`RunBatch` 全濾時卡 running、500 整數倍空批次卡 running | 文件已修正；`lastSyncAt` 改 `'idle'`；`RunBatch` 改 `mapped > 0`；`pending()==0` 改以 `UpsertSyncStateWithoutTx` 收尾；補邊界測試 |
+| 2026-12-02 | Main Agent（任務 12a 修正） | `sync_jobs.enqueued_at`（DB `UTC_TIMESTAMP(6)`）＋ `DeleteSyncJob` compare-and-delete 已落地；`processed_at` 上界改用 `enqueued_at` | 已修正，見 `doc/plans/2026-12-02-sync-job-revive-race.md`；同步更新 spec／sync／sync-queue 文件 |
 
 ---
 

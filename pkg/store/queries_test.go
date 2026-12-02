@@ -277,3 +277,84 @@ func TestGetLastSyncAtByTenantUsesIdle(t *testing.T) {
 	require.True(t, ok, "應回傳 idle 的 tenant")
 	require.True(t, at.Equal(idleAt), "應取 idle 時間而非較晚的 failed")
 }
+
+// enqueueTestJob 以固定租戶入列一筆 job，供 sync_jobs 相關測試共用。
+func enqueueTestJob(t *testing.T, s *Store, reason string) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		return s.EnqueueSyncJob(ctx, tx, SyncJob{
+			TenantID: "t-jobs", Entity: "INVOICES", XeroID: "inv-1",
+			Reason: reason, CreatedAt: time.Now().UTC(),
+		})
+	}))
+}
+
+// TestEnqueueSyncJobReviveRefreshesEnqueuedAt 驗證同鍵重送會刷新 enqueued_at 與 reason。
+func TestEnqueueSyncJobReviveRefreshesEnqueuedAt(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, s.DeleteTenant(ctx, "t-jobs")) })
+	enqueueTestJob(t, s, "webhook:CREATE")
+	first, err := s.GetPendingSyncJobs(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+
+	// 不依賴時間前進（微秒解析度下 Sleep 不保證），直接比對重送後 enqueued_at 必須改變；
+	// 若 ON DUPLICATE KEY UPDATE 未刷新 enqueued_at（舊行為），兩者會相等而失敗。
+	enqueueTestJob(t, s, "webhook:UPDATE")
+
+	second, err := s.GetPendingSyncJobs(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, second, 1)
+	require.Equal(t, "webhook:UPDATE", second[0].Reason)
+	require.False(t, second[0].EnqueuedAt.Equal(first[0].EnqueuedAt), "重送應刷新 enqueued_at")
+}
+
+// TestDeleteSyncJobSkipsRevivedJob 驗證處理期間被復活的 job 不會被舊快照刪掉。
+func TestDeleteSyncJobSkipsRevivedJob(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, s.DeleteTenant(ctx, "t-jobs")) })
+	enqueueTestJob(t, s, "webhook:CREATE")
+	jobs, err := s.GetPendingSyncJobs(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	stale := jobs[0]
+
+	time.Sleep(2 * time.Millisecond)
+	enqueueTestJob(t, s, "webhook:UPDATE")
+
+	var deleted bool
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var derr error
+		deleted, derr = s.DeleteSyncJob(ctx, tx, stale.ID, stale.EnqueuedAt)
+		return derr
+	}))
+	require.False(t, deleted)
+	jobs, err = s.GetPendingSyncJobs(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1, "被復活的 job 應保留 pending")
+}
+
+// TestDeleteSyncJobDeletesUnchangedJob 驗證 enqueued_at 未變時 compare-and-delete 會真的刪除。
+func TestDeleteSyncJobDeletesUnchangedJob(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	t.Cleanup(func() { require.NoError(t, s.DeleteTenant(ctx, "t-jobs")) })
+	enqueueTestJob(t, s, "webhook:CREATE")
+	jobs, err := s.GetPendingSyncJobs(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+
+	var deleted bool
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var derr error
+		deleted, derr = s.DeleteSyncJob(ctx, tx, jobs[0].ID, jobs[0].EnqueuedAt)
+		return derr
+	}))
+	require.True(t, deleted)
+	jobs, err = s.GetPendingSyncJobs(ctx, 10)
+	require.NoError(t, err)
+	require.Empty(t, jobs)
+}

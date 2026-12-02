@@ -120,7 +120,7 @@ cursor_time = IF(
 | `Run`／`RunBatch` 失敗（defer） | `MarkSyncFailed` | `failed` | 錯誤訊息 | 不變 | 更新為當前時間 |
 
 - `MarkSyncRunning` 與 `MarkSyncFailed` 用 `s.db.ExecContext`，不用交易（失敗時資料交易已回滾，無法用交易）。
-- `MarkSyncFailed` 會更新 `last_run_at`，確保從 `sync_state` 可以看出最近一次嘗試同步的時間（即使失敗）。
+- `MarkSyncFailed` 會更新 `last_run_at`，確保從 `sync_state` 可以看出最近一次嘗試同步的時間（即使失敗）；失敗路徑的 `last_run_at` 以 `UTC_TIMESTAMP(6)` 寫入，與應用端 UTC 同一時鐘域。
 - `r.store == nil` 時跳過狀態轉換（維持無 DB 的單元測試行為）。
 - `defer MarkSyncFailed` 確保所有 return path 都會標記 failed；忽略 `MarkSyncFailed` 自身的錯誤，避免掩蓋原始錯誤。
 
@@ -212,7 +212,7 @@ TEST_MYSQL_DSN="root:root@tcp(127.0.0.1:13315)/xero_mirror_test?parseTime=true&l
 - **Invoices 缺 ID 補抓**：`IDs` + `Statuses` 組合無官方明文範例，`RunBatch` 對未回傳的 ID 逐筆 `RunSingle`（404 → `DELETED`）；Contacts 沒有 single get，缺 ID 只記 Warn。
 - **credit notes 補查屬 best-effort**：`where=Status=="VOIDED"`／`"DELETED"` 在 cursor 模式同樣帶 `If-Modified-Since`，若作廢／刪除未更新 `UpdatedDateUTC` 就會漏抓；主路徑是 webhook `data.Status`，首跑與月度回補不受此限。
 - **`RunBatch` 以 `mapped > 0` 判斷 final flush**；`mapped == 0`（全部被 mapping 濾掉）時會以 `UpsertSyncStateWithoutTx` 收 `idle`，不推進 cursor。
-- **job revive 競態（任務 12a）**：處理中同資源再收到 webhook，upsert 復活同一列但 `created_at` 不更新，`finishJob` 以 `id` 刪除可能連新事件一起刪，遺失一次更新；`webhook_events.processed_at` 也可能暫停 pending，直到下一次事件。cron 增量可補上大部分。
+- **job revive 競態（任務 12a，已修正 2026-12-02）**：`sync_jobs.enqueued_at` 由 DB `UTC_TIMESTAMP(6)` 產生、upsert 復活時刷新；`finishJob`／`markJobFailed` 以 `(id, enqueued_at)` compare-and-delete，處理期間被復活或已被其他 worker 刪除時保留 pending、不寫 `failed_sync_jobs`，下一輪重做（同步冪等）；`processed_at` 上界改用 `enqueued_at`。
 - 分塊寫入：每累積 500 列就 `flush` 一次，記憶體上限約 600 列（未達門檻的尾段）＋單頁 JSON；交易時間短，不會因資料量大而拉長。
 - 中途失敗時先前已 flush 的 chunk 會留在 DB（可能見到部分新資料）；單查詢實體的 cursor 已更新到最後一個成功的 chunk（`maxAt - 1s`），多查詢實體則未推進；下次重跑從該 cursor 繼續，靠 `ON DUPLICATE KEY UPDATE` 冪等覆蓋重複抓取的資料。
 - -1 秒策略可能導致重複抓取部分資料（最多 1 秒內的資料），但冪等 upsert 會處理，不會產生重複列。

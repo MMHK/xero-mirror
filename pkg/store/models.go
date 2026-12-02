@@ -58,6 +58,7 @@ type SyncJob struct {
 	Status     string
 	LastError  *string
 	CreatedAt  time.Time
+	EnqueuedAt time.Time
 	FinishedAt *time.Time
 }
 

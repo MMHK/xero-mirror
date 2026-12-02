@@ -74,9 +74,9 @@ Queue 看到 `webhook:status:` 前綴就呼叫 `store.MarkStatus`（只 UPDATE `
 
 ### 4.2 `webhook_events.processed_at`
 
-`finishJob` 在同一個交易內補寫 `processed_at`（條件 `tenant_id`／`entity`／`xero_id` 相符、`processed_at IS NULL`、`received_at <= job.created_at`），狀態 job 與一般同步 job 共用。失敗 job 不標記，事件維持 pending。
+`finishJob` 在同一個交易內補寫 `processed_at`（條件 `tenant_id`／`entity`／`xero_id` 相符、`processed_at IS NULL`、`received_at <= job.enqueued_at`），狀態 job 與一般同步 job 共用。失敗 job 不標記，事件維持 pending。
 
-**已知競態（任務 12a，未修）**：`sync_jobs` upsert 會復活處理中的同一列但保留原 `created_at`；`finishJob`／`markJobFailed` 以 `id` 刪除，可能把處理期間新到的事件一起刪掉，造成遺失一次更新、`processed_at` 暫停 pending。根治需 `enqueued_at` + compare-and-delete。
+**revive 競態（任務 12a，已修正 2026-12-02）**：`sync_jobs.enqueued_at` 由 DB `UTC_TIMESTAMP(6)` 產生，upsert 復活同一列時刷新；`finishJob`／`markJobFailed` 以 `(id, enqueued_at)` compare-and-delete，只有快照值仍相符才刪除。若處理期間同資源再收到事件（`enqueued_at` 已變），或該列已被其他 worker 刪除，`DeleteSyncJob` 回 `false`，此時保留 pending、不寫 `failed_sync_jobs`，下一輪重做（同步冪等）；多實例下「列已不存在」同樣視為已由其他 worker 處理，不重複寫失敗紀錄。`processed_at` 的上界改用 `enqueued_at`，處理期間新到的事件（`received_at` 更晚）不會被誤標。此比對依賴 `MYSQL_DSN` 的 `loc=UTC`；啟動期已強制驗證，避免非 UTC 造成時間比對失效。
 
 ## 5. 資料結構
 
@@ -110,6 +110,7 @@ CREATE TABLE sync_jobs (
     status varchar(32) NOT NULL DEFAULT 'pending',  -- 永遠為 'pending'
     last_error TEXT NULL,                            -- 未使用（失敗 job 移至 failed_sync_jobs）
     created_at datetime(6) NOT NULL,
+    enqueued_at datetime(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)), -- DB 產生，upsert 復活時刷新
     finished_at datetime(6) NULL,                    -- 未使用
     PRIMARY KEY (id),
     UNIQUE KEY uniq_sync_jobs_resource (tenant_id, entity, xero_id),
@@ -122,6 +123,7 @@ CREATE TABLE sync_jobs (
 - 成功的 job：直接刪除
 - 失敗的 job：刪除後插入 `failed_sync_jobs`
 - 新的 webhook 事件可以正常 INSERT，不會被舊記錄阻擋
+- `enqueued_at` 由 DB 產生（migration `0020` 的 `DEFAULT (UTC_TIMESTAMP(6))`；insert 與 `ON DUPLICATE KEY UPDATE` 皆用 `UTC_TIMESTAMP(6)`），**應用端不自行寫入**；以 `UTC_TIMESTAMP(6)` 產生，避免 session `time_zone` 造成與應用端 `received_at`（UTC）跨時鐘域比較
 
 ### 5.3 failed_sync_jobs 表
 
@@ -174,7 +176,7 @@ CREATE TABLE failed_sync_jobs (
 **問題**：Invoice A 短時間內被更新 3 次。
 
 **解法**：`sync_jobs` 的 UNIQUE KEY `(tenant_id, entity, xero_id)` 確保只有一筆 job，
-新事件會刷新 `status = 'pending'`（`ON DUPLICATE KEY UPDATE`），處理時抓取最新狀態。
+新事件會刷新 `status = 'pending'` 與 `enqueued_at`（`ON DUPLICATE KEY UPDATE`），處理時抓取最新狀態；處理中的 job 若因此被復活，compare-and-delete 會保留該列待下一輪重做。
 
 ## 8. 與舊架構的差異
 
